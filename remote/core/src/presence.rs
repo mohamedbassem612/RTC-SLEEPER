@@ -19,6 +19,24 @@ pub fn schedule_label(status: &str) -> &str {
         other => other,
     }
 }
+/// Shown while the embedded Tailscale node is still restoring its saved login. This is normal
+/// right after the app opens and is not an error, so background polls ignore it.
+pub const NETWORK_STARTING: &str = "Private network is connecting…";
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum NetworkPhase {
+    Running,
+    /// Restoring the saved login. Becomes Running by itself within seconds.
+    Connecting,
+    /// The user must sign in (again) from Settings.
+    SignedOut,
+}
+pub fn network_phase(backend_state: &str) -> NetworkPhase {
+    match backend_state {
+        "Running" => NetworkPhase::Running,
+        "" | "Starting" | "NoState" => NetworkPhase::Connecting,
+        _ => NetworkPhase::SignedOut, // NeedsLogin, NeedsMachineAuth, Stopped, ...
+    }
+}
 /// Who caused a sleep, in words. `by` is the actor stored with the schedule. The actor is
 /// declared by the caller (the GUI and phone say "user", agents are expected to say "agent"),
 /// so this is what the caller claimed, not something the laptop can prove.
@@ -79,6 +97,20 @@ pub fn sleep_entry(rec: &Value) -> (String, String, String) {
     };
     (slept, woke, by)
 }
+/// True once a scheduled sleep time has passed while the schedule is still active.
+fn scheduled_sleep_started(state: &Value, now: u64) -> bool {
+    matches!(state["status"].as_str().unwrap_or(""), "scheduled" | "sleeping")
+        && state["next_sleep"].as_u64().is_some_and(|n| now + 5 >= n)
+}
+/// When the laptop is believed to be asleep: the expected wake time (unix seconds). While this
+/// returns Some, the phone should stop trying to connect, because every attempt would only time
+/// out. Checking again is the user's choice (Refresh) or the wake time arriving.
+pub fn sleeping_until(state: &Value, online: bool, now: u64) -> Option<u64> {
+    if online || !scheduled_sleep_started(state, now) {
+        return None;
+    }
+    state["next_wake"].as_u64().filter(|w| now < *w)
+}
 /// What the phone can honestly say about the laptop. While the laptop sleeps it cannot answer,
 /// so "sleeping" is inferred from the last confirmed schedule: the sleep time has passed and
 /// the connection stopped.
@@ -94,8 +126,7 @@ pub fn presence(state: &Value, online: bool, heard: bool, now: u64) -> (String, 
             ("Laptop awake".into(), String::new())
         };
     }
-    let slept = matches!(status, "scheduled" | "sleeping")
-        && state["next_sleep"].as_u64().is_some_and(|n| now + 5 >= n);
+    let slept = scheduled_sleep_started(state, now);
     if slept {
         // Prefer the sleep the laptop itself recorded and left open; otherwise describe the
         // scheduled sleep that has just started.
@@ -208,5 +239,23 @@ mod tests {
         assert_eq!(h, "Laptop sleeping");
         assert!(d.contains("will wake at Mon 23 Nov, 7:00 AM"), "{d}");
         assert!(d.contains("the user, from the phone (Pixel)"), "{d}");
+    }
+    #[test]
+    fn network_phases() {
+        assert_eq!(network_phase("Running"), NetworkPhase::Running);
+        assert_eq!(network_phase("Starting"), NetworkPhase::Connecting);
+        assert_eq!(network_phase("NoState"), NetworkPhase::Connecting);
+        assert_eq!(network_phase("NeedsLogin"), NetworkPhase::SignedOut);
+        assert_eq!(network_phase("Stopped"), NetworkPhase::SignedOut);
+    }
+    #[test]
+    fn polling_pauses_only_while_believed_asleep() {
+        let s = json!({"status":"scheduled","next_sleep":1000,"next_wake":30000});
+        assert_eq!(sleeping_until(&s, false, 500), None); // sleep time not reached yet
+        assert_eq!(sleeping_until(&s, false, 2000), Some(30000));
+        assert_eq!(sleeping_until(&s, true, 2000), None); // it answered: awake
+        assert_eq!(sleeping_until(&s, false, 30001), None); // wake time passed: look again
+        let idle = json!({"status":"idle","next_sleep":null,"next_wake":null});
+        assert_eq!(sleeping_until(&idle, false, 2000), None); // never assume sleep without a schedule
     }
 }

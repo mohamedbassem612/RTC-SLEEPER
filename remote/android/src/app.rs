@@ -1,12 +1,14 @@
 use android_activity::AndroidApp;
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, Context, Result};
 use eframe::egui::{self, Color32, RichText, Vec2};
 use jni::{
     objects::{JObject, JString, JValue},
     JNIEnv, JavaVM,
 };
 use rtc_remote_core::cache::{merge_history, PhoneCache, MAX_HISTORY};
-use rtc_remote_core::presence::{dur, presence, schedule_label, sleep_entry};
+use rtc_remote_core::presence::{
+    dur, network_phase, presence, schedule_label, sleep_entry, sleeping_until, NetworkPhase, NETWORK_STARTING,
+};
 use rtc_remote_core::{tailnet::TailNode, *};
 use serde_json::{json, Value};
 use std::{
@@ -163,9 +165,12 @@ fn transient(e: &anyhow::Error) -> bool {
     }) || {
         // The embedded Go network layer reports its own timeouts as plain text only.
         let text = e.to_string();
-        text.contains("deadline") || text.contains("timed out")
+        text.contains("deadline") || text.contains("timed out") || text.contains("i/o timeout")
     }
 }
+/// Longest gap between two answers before the laptop counts as unreachable. A poll can take up to
+/// 12 s plus the 5 s pause, so anything shorter flips between awake and lost on slow links.
+const ONLINE_WINDOW: Duration = Duration::from_secs(30);
 struct Mobile {
     node: Option<Arc<TailNode>>,
     session: Option<Session>,
@@ -181,6 +186,12 @@ struct Mobile {
     applied: u64,
     error_from_poll: bool,
     seen_resume: Option<u64>,
+    /// A refresh failed after we had already heard from the laptop. Cleared by the next success.
+    lost: bool,
+    /// The first refresh after opening the app has finished (it always runs, even if the saved
+    /// data says the laptop sleeps, because it may have woken while the app was closed).
+    probed: bool,
+    started: Instant,
     banner: Option<(String, Instant)>,
     settings_open: bool,
     confirm_signout: bool,
@@ -242,11 +253,11 @@ fn prepare_network(node: &Option<Arc<TailNode>>, demo: bool, tx: &Sender<Message
         .unwrap_or("Starting")
         .to_string();
     let _ = tx.send(Message::NetworkInfo(status));
-    ensure!(
-        state == "Running",
-        "Private network: {state}. Reconnect or sign in below."
-    );
-    Ok(())
+    match network_phase(&state) {
+        NetworkPhase::Running => Ok(()),
+        NetworkPhase::Connecting => bail!(NETWORK_STARTING),
+        NetworkPhase::SignedOut => bail!("Private network is signed out. Open Settings to sign in."),
+    }
 }
 impl Mobile {
     fn new(ctx: &egui::Context) -> Self {
@@ -287,6 +298,9 @@ impl Mobile {
             applied: 0,
             error_from_poll: false,
             seen_resume: None,
+            lost: false,
+            probed: false,
+            started: Instant::now(),
             banner: None,
             settings_open: false,
             confirm_signout: false,
@@ -611,6 +625,7 @@ impl Mobile {
                     }
                 }
                 Message::Status(v, seq, background) => {
+                    self.probed = true;
                     if background {
                         self.polling = false;
                     } else {
@@ -622,9 +637,7 @@ impl Mobile {
                         self.applied = seq;
                         let new_resume = v["last_resume"].as_u64();
                         let had_status = self.last_ok.is_some() || self.from_saved;
-                        let was_lost = self
-                            .last_ok
-                            .is_some_and(|t| t.elapsed() >= Duration::from_secs(15));
+                        let was_lost = std::mem::take(&mut self.lost);
                         let by_system = v["history"]
                             .as_array()
                             .and_then(|h| h.last())
@@ -668,6 +681,9 @@ impl Mobile {
                     self.last_ok = Some(Instant::now());
                 }
                 Message::Error(e, is_transient, background) => {
+                    if e != NETWORK_STARTING {
+                        self.probed = true;
+                    }
                     if background {
                         self.polling = false;
                     } else {
@@ -680,13 +696,24 @@ impl Mobile {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) = format!("error: {e}");
                     }
+                    if background && e == NETWORK_STARTING {
+                        // Normal while the saved login is restored right after the app opens.
+                        continue;
+                    }
+                    if background && self.last_ok.is_some() {
+                        self.lost = true;
+                    }
                     if background && is_transient {
                         // A passing hiccup during a silent refresh: keep the last known status.
                         // "Connection lost" appears by itself if it lasts.
                         continue;
                     }
                     self.error = if is_transient {
-                        "Laptop connection timed out or was interrupted. Refresh status to retry. No action was automatically repeated.".into()
+                        if sleeping_until(&self.state, false, now()).is_some() {
+                            "No answer. The laptop is probably asleep.".into()
+                        } else {
+                            "Laptop connection timed out or was interrupted. Refresh status to retry. No action was automatically repeated.".into()
+                        }
                     } else {
                         e
                     };
@@ -725,6 +752,8 @@ impl Mobile {
                 Some(w) => format!("Signed in as {w}"),
                 None => "Signed in".to_string(),
             }
+        } else if network_phase(&state) == NetworkPhase::Connecting {
+            "Connecting to the private network…".to_string()
         } else {
             format!("Not signed in ({state})")
         });
@@ -896,11 +925,22 @@ impl eframe::App for Mobile {
         if self.cache_dirty && self.last_saved.elapsed() > Duration::from_secs(2) {
             self.save_cache();
         }
-        let reachable = self.last_ok.is_some_and(|t| t.elapsed() < Duration::from_secs(15));
-        if !self.busy
+        let reachable = self.last_ok.is_some_and(|t| t.elapsed() < ONLINE_WINDOW);
+        // Believed asleep: do not knock until the wake time (or the user presses Refresh).
+        let asleep = self.probed && sleeping_until(&self.state, reachable, now()).is_some();
+        let lost_for = self.last_ok.map_or(self.started.elapsed(), |t| t.elapsed());
+        let interval = if reachable {
+            5
+        } else if lost_for < Duration::from_secs(90) {
+            3
+        } else {
+            15 // unreachable for a while: stop draining the battery with 3 s retries
+        };
+        if !asleep
+            && !self.busy
             && !self.polling
             && self.confirm.is_none()
-            && self.last_poll.elapsed() > Duration::from_secs(if reachable { 5 } else { 3 })
+            && self.last_poll.elapsed() > Duration::from_secs(interval)
         {
             self.last_poll = Instant::now();
             if self.session.is_some() {
@@ -916,16 +956,20 @@ impl eframe::App for Mobile {
             if self.busy{ui.horizontal(|ui|{ui.spinner();ui.label(if self.node.is_none(){"Starting private network…"}else{"Refreshing connection…"});});}
             if !self.error.is_empty(){ui.colored_label(Color32::from_rgb(255,150,150),&self.error);}
             if self.session.is_some() && !self.demo {
-                let network_state=self.network["BackendState"].as_str().unwrap_or("Starting");
-                if network_state!="Running" {
-                    ui.label(format!("Private network: {network_state}"));
-                    if ui.button("Open Settings to sign in").clicked(){self.settings_open=true;}
-                    if self.node.is_none() && !self.busy && ui.button("Reconnect private network").clicked(){self.start_network();}
+                let phase=network_phase(self.network["BackendState"].as_str().unwrap_or("Starting"));
+                match phase {
+                    NetworkPhase::Running=>{}
+                    NetworkPhase::Connecting=>{if !self.busy{ui.horizontal(|ui|{ui.spinner();ui.label("Connecting to private network…");});}}
+                    NetworkPhase::SignedOut=>{
+                        ui.label("Private network: signed out");
+                        if ui.button("Open Settings to sign in").clicked(){self.settings_open=true;}
+                    }
                 }
+                if phase!=NetworkPhase::Running && self.node.is_none() && !self.busy && ui.button("Reconnect private network").clicked(){self.start_network();}
             }
             if self.session.is_none(){
-                ui.heading("1. Private network");let running=self.network["BackendState"]=="Running";ui.label(if running{"Connected to your private network"}else{"Sign in once to your Tailscale account"});
-                if !running&&ui.button("Open Settings to sign in").clicked(){self.settings_open=true;}
+                ui.heading("1. Private network");let phase=network_phase(self.network["BackendState"].as_str().unwrap_or("Starting"));ui.label(match phase{NetworkPhase::Running=>"Connected to your private network",NetworkPhase::Connecting=>"Connecting to your private network…",NetworkPhase::SignedOut=>"Sign in once to your Tailscale account"});
+                if phase==NetworkPhase::SignedOut&&ui.button("Open Settings to sign in").clicked(){self.settings_open=true;}
                 if self.node.is_none()&&!self.busy&&ui.button("Connect private network").clicked(){self.start_network();}
                 ui.separator();ui.heading("2. Pair your laptop");ui.label("On your laptop: Settings > Remote Control > New pairing code.");
                 if ui.button("Scan QR Code").clicked(){if let Err(e)=java_string("scanQr",None){self.error=e.to_string();}}
@@ -934,16 +978,17 @@ impl eframe::App for Mobile {
                 if ui.add_enabled(!self.busy,egui::Button::new("Pair Laptop").min_size(Vec2::new(ui.available_width(),46.))).clicked(){self.pair();}
                 ui.label("A pairing code lasts 15 minutes and works once. After pairing, approve this phone on the laptop and check that the Device ID matches.");
             }else{
-                let online=self.last_ok.map(|t|t.elapsed()<Duration::from_secs(15)).unwrap_or(false);let status=self.state["status"].as_str().unwrap_or("").to_string();
+                let online=self.last_ok.map(|t|t.elapsed()<ONLINE_WINDOW).unwrap_or(false);let status=self.state["status"].as_str().unwrap_or("").to_string();
                 let heard=self.last_ok.is_some()||self.from_saved;let (heading,detail)=presence(&self.state,online,heard,now());
                 ui.heading(heading);
                 if let Some(s)=&self.session{ui.small(format!("Device ID: {}",device_id(s)));}
                 if !detail.is_empty(){ui.label(detail);}
+                if self.probed{if let Some(w)=sleeping_until(&self.state,online,now()){let at=self.state["next_wake_text"].as_str().unwrap_or("the expected wake time").to_string();ui.label(format!("Not trying to connect until {at} ({} from now). Press Refresh status to check now.",dur(w-now())));}}
                 if let Some((text,at))=&self.banner{if at.elapsed()<Duration::from_secs(30){ui.colored_label(egui::Color32::from_rgb(80,200,120),text);}}
                 if self.from_saved&&!online{if let Some(at)=self.data_epoch{ui.label(format!("Showing saved data from {} ago.",dur(now().saturating_sub(at))));}}
                 if heard{ui.label(format!("Schedule: {}",schedule_label(&status)));}
                 if let Some(rec)=self.history.last(){let (a,b,c)=sleep_entry(rec);ui.label("Last sleep");ui.label(a);ui.label(b);ui.label(c);}else if let Some(w)=self.state["last_resume"].as_u64(){ui.label(format!("Last woke up: {} ago",dur(now().saturating_sub(w))));}
-                if let Some(next)=self.state["next_sleep"].as_u64(){let seconds=next.saturating_sub(now());ui.label(format!("Will sleep in: {} h {} min {} s",seconds/3600,seconds/60%60,seconds%60));}
+                if let Some(next)=self.state["next_sleep"].as_u64().filter(|n|*n>now()){let seconds=next-now();ui.label(format!("Will sleep in: {} h {} min {} s",seconds/3600,seconds/60%60,seconds%60));}
                 if let Some(message)=self.state["message"].as_str().filter(|s|!s.is_empty()){ui.label(message);}
                 if ui.add_enabled(!self.busy,egui::Button::new("Refresh status")).clicked(){self.command("status",json!({}));}
                 ui.separator();toggle(ui,&mut self.now,"Sleep Now");ui.add_enabled_ui(!self.now,|ui|{time_fields(ui,"Sleep at",&mut self.sh,&mut self.sm,&mut self.sp);});time_fields(ui,"Wake up at",&mut self.wh,&mut self.wm,&mut self.wp);
