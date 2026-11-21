@@ -43,6 +43,11 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.4.0'
+      - name: Test remote protocol and isolated mock backend
+        run: |
+          cargo test --locked --manifest-path remote/Cargo.toml --workspace
+          cargo build --locked --manifest-path remote/Cargo.toml -p rtc-sleeper-remote
+          python3 -m unittest discover -s tests -p test_remote.py -v
       - name: Install Android build tools
         run: |
           sdkmanager_path="$(find "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -n 1)"

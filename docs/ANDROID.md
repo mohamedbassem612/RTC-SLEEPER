@@ -15,7 +15,7 @@ The Android UI, pairing protocol, validation and remote client are Rust. A small
    ```
 
 3. In the desktop app select **Settings → Private network → Sign in** (the same place offers **Sign out** to switch accounts). Authenticate in your browser with your Tailscale account; pairing codes are then under **Settings → Remote Control**.
-4. Install the signed Android APK. Open RTC Sleeper, tap **Settings → Sign in** and use the **same tailnet**, then return to the app. Sign out, **Forget this laptop**, the **Sleep history** list and **Clear saved data** are in the same Settings screen. Each sleep records when it started, who caused it (the user, an agent, or the system outside RTC Sleeper), when it was meant to end and how it really ended.
+4. Install the signed Android APK. Open RTC Sleeper, tap **Settings → Tailscale → Sign In** and use the **same tailnet**, then return to the app. Sign out is in Tailscale settings, **Forget Laptop** is under **My Laptop**, and **Clear Saved Data** is under **Advanced**. **History** has its own bottom navigation tab. Each sleep records when it started, who caused it (the user, an agent, or the system outside RTC Sleeper), when it was meant to end and how it really ended.
 5. On the desktop open **Settings → Remote Control**. The QR and **24-word pairing phrase** appear automatically once connected. On Android choose **Scan QR Code**, or enter/paste the phrase, then select **Pair Laptop**. Select the new phone in the desktop list and click **Allow selected**. Until approved, it cannot read status or send commands. Use the same QR/phrase to add another phone; each needs separate approval.
 
 Tailscale enrollment and application pairing are separate. The QR/phrase authorizes this phone to control this laptop; it does not contain a Tailscale auth key or bypass network enrollment. Camera permission is requested only when scanning. Phrase entry works without a camera.
@@ -27,6 +27,20 @@ The desktop is the access authority. **Settings → Remote Control** lists paire
 **Revoke all paired phones** invalidates all device tokens on the laptop. Forgetting a laptop on the phone removes its local credential; revoke it on the laptop as well to invalidate server-side access.
 
 ## Controls
+
+### Android interface
+
+The Rust/egui interface uses an AMOLED black background, purple primary actions, rounded cards and bottom navigation for **Home**, **Schedule**, **History**, and **Settings**. Home distinguishes a reachable laptop, inferred scheduled sleep, and an unreachable laptop. Offline information carries its last-confirmed timestamp. Sleep Now opens the wake-time editor before asking for confirmation; Cancel Editing restores the previous selections without sending a remote command.
+
+Schedule supports 12-hour sleep/wake fields, weekly repeat, pause/resume and removal. The Next Execution card displays the laptop's currently accepted cycle. The engine calculates a newly edited schedule only when it is submitted; Android does not guess the laptop's timezone. History groups actual sleep records by date and filters All, Success and Failed. An unfinished sleep is not counted as a confirmed success or failure. RTC conflicts remain actionable dashboard warnings and appear in activity logs rather than fabricated sleep records.
+
+Warning actions only refresh status, open the scanner, open Tailscale settings, show local details, or fetch logs. Destructive local actions and remote changes require confirmation. Expected sleep does not generate an Offline warning, and a connection timeout never repeats a mutating command.
+
+The following reference-design features have no existing backend implementation and are not offered as working settings: notifications, startup preferences, theme switching/dynamic colors, custom laptop names, and cancelling an in-flight connection request. Approval-pending and blocked devices share one existing server error, so the UI explains both possibilities without pretending to distinguish them. Remote approval, blocking and global access controls remain on the laptop.
+
+**Pairing implementation discrepancy:** despite the reusable-code description above, this checkout's `remote/core/src/lib.rs` currently enforces a 900-second, single-use ticket, and its protocol/integration tests explicitly verify consumption and expiry. This UI change does not alter that protocol or device permissions. The invalid-code warning therefore says to generate a new code on the laptop, without promising a lifetime. The reusable-code contract and the Rust implementation still need a separate reconciliation.
+
+### Remote operations
 
 - Status, live RTC alarm and time until scheduled sleep.
 - Sleep and wake times, Sleep Now, weekly repeat.

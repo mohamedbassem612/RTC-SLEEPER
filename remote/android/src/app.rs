@@ -7,7 +7,8 @@ use jni::{
 };
 use rtc_remote_core::cache::{merge_history, PhoneCache, MAX_HISTORY};
 use rtc_remote_core::presence::{
-    dur, network_phase, presence, schedule_label, sleep_entry, sleeping_until, NetworkPhase, NETWORK_STARTING,
+    dur, network_phase, presence, schedule_label, sleep_entry, sleeping_until, NetworkPhase,
+    NETWORK_STARTING,
 };
 use rtc_remote_core::{tailnet::TailNode, *};
 use serde_json::{json, Value};
@@ -155,7 +156,13 @@ fn transient(e: &anyhow::Error) -> bool {
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
             return matches!(
                 io.kind(),
-                TimedOut | WouldBlock | ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof | Interrupted
+                TimedOut
+                    | WouldBlock
+                    | ConnectionReset
+                    | ConnectionAborted
+                    | BrokenPipe
+                    | UnexpectedEof
+                    | Interrupted
             ) || io.raw_os_error() == Some(11);
         }
         if let Some(j) = cause.downcast_ref::<serde_json::Error>() {
@@ -193,8 +200,14 @@ struct Mobile {
     probed: bool,
     started: Instant,
     banner: Option<(String, Instant)>,
-    settings_open: bool,
-    confirm_signout: bool,
+    screen: ui::Screen,
+    settings_section: usize,
+    history_filter: usize,
+    alternative_pairing: bool,
+    details_open: bool,
+    repeat_enabled: bool,
+    schedule_enabled: bool,
+    draft_backup: Option<Value>,
     open_when_ready: bool,
     /// Unix time of the newest laptop data held here (live or restored from the saved copy).
     data_epoch: Option<u64>,
@@ -256,7 +269,9 @@ fn prepare_network(node: &Option<Arc<TailNode>>, demo: bool, tx: &Sender<Message
     match network_phase(&state) {
         NetworkPhase::Running => Ok(()),
         NetworkPhase::Connecting => bail!(NETWORK_STARTING),
-        NetworkPhase::SignedOut => bail!("Private network is signed out. Open Settings to sign in."),
+        NetworkPhase::SignedOut => {
+            bail!("Private network is signed out. Open Settings to sign in.")
+        }
     }
 }
 impl Mobile {
@@ -266,6 +281,10 @@ impl Mobile {
         visuals.window_fill = Color32::BLACK;
         visuals.override_text_color = Some(Color32::from_gray(240));
         visuals.selection.bg_fill = Color32::from_gray(100);
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(25, 23, 31);
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(45, 36, 62);
+        visuals.widgets.active.bg_fill = Color32::from_rgb(115, 72, 210);
+        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(18, 18, 22);
         ctx.set_visuals(visuals);
         let mut style = (*ctx.style()).clone();
         style.spacing.item_spacing = Vec2::new(10., 14.);
@@ -302,8 +321,14 @@ impl Mobile {
             probed: false,
             started: Instant::now(),
             banner: None,
-            settings_open: false,
-            confirm_signout: false,
+            screen: ui::Screen::Home,
+            settings_section: 0,
+            history_filter: 0,
+            alternative_pairing: false,
+            details_open: false,
+            repeat_enabled: false,
+            schedule_enabled: true,
+            draft_backup: None,
             open_when_ready: false,
             data_epoch: None,
             from_saved: false,
@@ -330,12 +355,16 @@ impl Mobile {
         if app.session.is_some() {
             app.load_cache();
         }
+        app.repeat_enabled = app.days.iter().any(|d| *d);
         app.last_form = app.form_value();
         app.start_network();
         app
     }
     fn cache_path() -> Option<PathBuf> {
-        activity().ok()?.internal_data_path().map(|d| d.join("phone-cache.json"))
+        activity()
+            .ok()?
+            .internal_data_path()
+            .map(|d| d.join("phone-cache.json"))
     }
     fn form_value(&self) -> Value {
         json!({"sh":self.sh,"sm":self.sm,"sp":self.sp,"wh":self.wh,"wm":self.wm,"wp":self.wp,
@@ -346,9 +375,8 @@ impl Mobile {
             return;
         };
         let f = &c.form;
-        let int = |k: &str, lo: i64, hi: i64, d: i32| {
-            f[k].as_i64().map_or(d, |v| v.clamp(lo, hi) as i32)
-        };
+        let int =
+            |k: &str, lo: i64, hi: i64, d: i32| f[k].as_i64().map_or(d, |v| v.clamp(lo, hi) as i32);
         self.sh = int("sh", 1, 12, self.sh);
         self.sm = int("sm", 0, 59, self.sm);
         self.wh = int("wh", 1, 12, self.wh);
@@ -369,7 +397,10 @@ impl Mobile {
         }
         self.logs = c.logs;
         self.history = c.history;
-        let incoming = self.state["history"].as_array().cloned().unwrap_or_default();
+        let incoming = self.state["history"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         merge_history(&mut self.history, &incoming, MAX_HISTORY);
     }
     fn save_cache(&mut self) {
@@ -381,7 +412,10 @@ impl Mobile {
         if let Some(path) = Self::cache_path() {
             let _ = PhoneCache {
                 saved: self.data_epoch.unwrap_or(0),
-                form: self.form_value(),
+                form: self
+                    .draft_backup
+                    .clone()
+                    .unwrap_or_else(|| self.form_value()),
                 state: self.state.clone(),
                 logs: self.logs.clone(),
                 history: self.history.clone(),
@@ -409,7 +443,10 @@ impl Mobile {
     }
     fn apply_network(&mut self, v: Value) {
         if self.open_when_ready {
-            if let Some(url) = v["AuthURL"].as_str().filter(|u| u.starts_with("https://login.tailscale.com/")) {
+            if let Some(url) = v["AuthURL"]
+                .as_str()
+                .filter(|u| u.starts_with("https://login.tailscale.com/"))
+            {
                 self.open_when_ready = false;
                 let _ = java_string("openBrowser", Some(url));
             }
@@ -585,7 +622,8 @@ impl Mobile {
                         *TEST_NODE
                             .get_or_init(Default::default)
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(node.clone());
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(node.clone());
                     }
                     self.node = Some(node);
                     self.error.clear();
@@ -662,7 +700,10 @@ impl Mobile {
                             self.seen_resume = new_resume;
                         }
                         self.state = v;
-                        let incoming = self.state["history"].as_array().cloned().unwrap_or_default();
+                        let incoming = self.state["history"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default();
                         merge_history(&mut self.history, &incoming, MAX_HISTORY);
                         self.data_epoch = Some(now());
                         self.from_saved = false;
@@ -694,7 +735,8 @@ impl Mobile {
                         *NETWORK_TEST_STATE
                             .get_or_init(Default::default)
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = format!("error: {e}");
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            format!("error: {e}");
                     }
                     if background && e == NETWORK_STARTING {
                         // Normal while the saved login is restored right after the app opens.
@@ -724,117 +766,10 @@ impl Mobile {
         }
     }
 }
-impl Mobile {
-    fn settings_ui(&mut self, ui: &mut egui::Ui) {
-        let red = Color32::from_rgb(255, 150, 150);
-        ui.add_space(22.);
-        ui.horizontal(|ui| {
-            if ui.button("Back").clicked() {
-                self.settings_open = false;
-                self.confirm_signout = false;
-            }
-            ui.heading("Settings");
-        });
-        ui.separator();
-        if !self.error.is_empty() {
-            ui.colored_label(red, &self.error);
-        }
-        ui.heading("Private network (Tailscale)");
-        let state = self.network["BackendState"]
-            .as_str()
-            .unwrap_or(if self.node.is_none() { "Not started" } else { "Starting" })
-            .to_string();
-        let running = state == "Running";
-        let uid = self.network["Self"]["UserID"].as_i64().unwrap_or(0).to_string();
-        let who = self.network["User"][uid.as_str()]["LoginName"].as_str().filter(|s| !s.is_empty());
-        ui.label(if running {
-            match who {
-                Some(w) => format!("Signed in as {w}"),
-                None => "Signed in".to_string(),
-            }
-        } else if network_phase(&state) == NetworkPhase::Connecting {
-            "Connecting to the private network…".to_string()
-        } else {
-            format!("Not signed in ({state})")
-        });
-        if self.busy || self.polling {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Working…");
-            });
-        }
-        if let Some(url) = self.network["AuthURL"]
-            .as_str()
-            .filter(|u| u.starts_with("https://login.tailscale.com/"))
-            .map(str::to_string)
-        {
-            if !running && ui.button("Finish signing in in the browser").clicked() {
-                let _ = java_string("openBrowser", Some(&url));
-            }
-        }
-        let idle = !self.busy && !self.polling;
-        if running {
-            if self.confirm_signout {
-                ui.label("Sign out of Tailscale? You will need to sign in again before you can control the laptop.");
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
-                        self.confirm_signout = false;
-                    }
-                    if ui.add_enabled(idle, egui::Button::new("Sign out")).clicked() {
-                        self.confirm_signout = false;
-                        self.network_account(true);
-                    }
-                });
-            } else if ui.add_enabled(idle, egui::Button::new("Sign out")).clicked() {
-                self.confirm_signout = true;
-            }
-        } else if self.node.is_none() {
-            if !self.busy && ui.button("Connect private network").clicked() {
-                self.start_network();
-            }
-        } else if ui.add_enabled(idle, egui::Button::new("Sign in")).clicked() {
-            self.network_account(false);
-        }
-        ui.separator();
-        ui.heading("Paired laptop");
-        if let Some(s) = &self.session {
-            ui.label(format!("Device ID: {}", device_id(s)));
-            if ui.button("Forget this laptop").clicked() {
-                self.forget_laptop();
-                self.settings_open = false;
-            }
-        } else {
-            ui.label("No laptop paired.");
-        }
-        ui.separator();
-        ui.heading("Sleep history");
-        if self.history.is_empty() {
-            ui.label("No sleeps recorded yet. Entries appear after the laptop sleeps and the phone reconnects.");
-        }
-        for rec in self.history.iter().rev().take(50) {
-            let (slept, woke, by) = sleep_entry(rec);
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(slept);
-                ui.label(woke);
-                ui.label(by);
-            });
-        }
-        ui.label(format!("{} entries kept on this phone (up to {MAX_HISTORY}).", self.history.len()));
-        if !self.history.is_empty() && ui.button("Clear sleep history").clicked() {
-            self.history.clear();
-            self.cache_dirty = true;
-        }
-        ui.separator();
-        ui.heading("Saved on this phone");
-        ui.label("The schedule fields, the last laptop status, the sleep history and the logs are kept on this phone so they stay visible while the laptop sleeps. The laptop holds the real schedule. Tailscale only carries the connection and stores nothing.");
-        if let Some(at) = self.data_epoch {
-            ui.label(format!("Laptop data saved {} ago.", dur(now().saturating_sub(at))));
-        }
-        if ui.button("Clear saved data").clicked() {
-            self.clear_saved();
-        }
-    }
-}
+
+#[path = "ui.rs"]
+mod ui;
+
 fn toggle(ui: &mut egui::Ui, value: &mut bool, label: &str) {
     ui.horizontal(|ui| {
         ui.label(label);
@@ -844,7 +779,7 @@ fn toggle(ui: &mut egui::Ui, value: &mut bool, label: &str) {
         }
         let t = ui.ctx().animate_bool(response.id, *value);
         let color = if *value {
-            Color32::from_gray(230)
+            ui::ACCENT
         } else {
             Color32::from_gray(45)
         };
@@ -871,14 +806,14 @@ fn time_fields(ui: &mut egui::Ui, name: &str, h: &mut i32, m: &mut i32, pm: &mut
             egui::DragValue::new(h)
                 .range(1..=12)
                 .speed(0.15)
-                .prefix("Hour "),
+                .custom_formatter(|v, _| format!("{v:02.0}")),
         );
         ui.label(":");
         ui.add(
             egui::DragValue::new(m)
                 .range(0..=59)
                 .speed(0.2)
-                .prefix("Min "),
+                .custom_formatter(|v, _| format!("{v:02.0}")),
         );
         if ui.button(if *pm { "PM" } else { "AM" }).clicked() {
             *pm = !*pm;
@@ -949,87 +884,7 @@ impl eframe::App for Mobile {
                 self.network_status();
             }
         }
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK).inner_margin(20)).show(ctx,|ui|{egui::ScrollArea::vertical().show(ui,|ui|{
-            if self.settings_open{self.settings_ui(ui);return;}
-            ui.add_space(22.);ui.horizontal(|ui|{ui.heading(RichText::new("RTC Sleeper").size(30.));ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{if ui.button("Settings").clicked(){self.settings_open=true;}});});ui.label("Private remote control · Rust");ui.separator();
-            if self.demo{ui.colored_label(Color32::YELLOW,"TEST MODE — simulated laptop only");}
-            if self.busy{ui.horizontal(|ui|{ui.spinner();ui.label(if self.node.is_none(){"Starting private network…"}else{"Refreshing connection…"});});}
-            if !self.error.is_empty(){ui.colored_label(Color32::from_rgb(255,150,150),&self.error);}
-            if self.session.is_some() && !self.demo {
-                let phase=network_phase(self.network["BackendState"].as_str().unwrap_or("Starting"));
-                match phase {
-                    NetworkPhase::Running=>{}
-                    NetworkPhase::Connecting=>{if !self.busy{ui.horizontal(|ui|{ui.spinner();ui.label("Connecting to private network…");});}}
-                    NetworkPhase::SignedOut=>{
-                        ui.label("Private network: signed out");
-                        if ui.button("Open Settings to sign in").clicked(){self.settings_open=true;}
-                    }
-                }
-                if phase!=NetworkPhase::Running && self.node.is_none() && !self.busy && ui.button("Reconnect private network").clicked(){self.start_network();}
-            }
-            if self.session.is_none(){
-                ui.heading("1. Private network");let phase=network_phase(self.network["BackendState"].as_str().unwrap_or("Starting"));ui.label(match phase{NetworkPhase::Running=>"Connected to your private network",NetworkPhase::Connecting=>"Connecting to your private network…",NetworkPhase::SignedOut=>"Sign in once to your Tailscale account"});
-                if phase==NetworkPhase::SignedOut&&ui.button("Open Settings to sign in").clicked(){self.settings_open=true;}
-                if self.node.is_none()&&!self.busy&&ui.button("Connect private network").clicked(){self.start_network();}
-                ui.separator();ui.heading("2. Pair your laptop");ui.label("On your laptop: Settings > Remote Control > New pairing code.");
-                if ui.button("Scan QR Code").clicked(){if let Err(e)=java_string("scanQr",None){self.error=e.to_string();}}
-                if ui.button("Enter Pairing Phrase").clicked(){if let Err(e)=java_string("enterPhrase",None){self.error=e.to_string();}}
-                ui.label("Or enter the 24-word pairing phrase:");ui.add(egui::TextEdit::multiline(&mut self.phrase).hint_text("Paste pairing phrase or scanned QR link").desired_rows(5).desired_width(f32::INFINITY));
-                if ui.add_enabled(!self.busy,egui::Button::new("Pair Laptop").min_size(Vec2::new(ui.available_width(),46.))).clicked(){self.pair();}
-                ui.label("A pairing code lasts 15 minutes and works once. After pairing, approve this phone on the laptop and check that the Device ID matches.");
-            }else{
-                let online=self.last_ok.map(|t|t.elapsed()<ONLINE_WINDOW).unwrap_or(false);let status=self.state["status"].as_str().unwrap_or("").to_string();
-                let heard=self.last_ok.is_some()||self.from_saved;let (heading,detail)=presence(&self.state,online,heard,now());
-                ui.heading(heading);
-                if let Some(s)=&self.session{ui.small(format!("Device ID: {}",device_id(s)));}
-                if !detail.is_empty(){ui.label(detail);}
-                if self.probed{if let Some(w)=sleeping_until(&self.state,online,now()){let at=self.state["next_wake_text"].as_str().unwrap_or("the expected wake time").to_string();ui.label(format!("Not trying to connect until {at} ({} from now). Press Refresh status to check now.",dur(w-now())));}}
-                if let Some((text,at))=&self.banner{if at.elapsed()<Duration::from_secs(30){ui.colored_label(egui::Color32::from_rgb(80,200,120),text);}}
-                if self.from_saved&&!online{if let Some(at)=self.data_epoch{ui.label(format!("Showing saved data from {} ago.",dur(now().saturating_sub(at))));}}
-                if heard{ui.label(format!("Schedule: {}",schedule_label(&status)));}
-                if let Some(rec)=self.history.last(){let (a,b,c)=sleep_entry(rec);ui.label("Last sleep");ui.label(a);ui.label(b);ui.label(c);}else if let Some(w)=self.state["last_resume"].as_u64(){ui.label(format!("Last woke up: {} ago",dur(now().saturating_sub(w))));}
-                if let Some(next)=self.state["next_sleep"].as_u64().filter(|n|*n>now()){let seconds=next-now();ui.label(format!("Will sleep in: {} h {} min {} s",seconds/3600,seconds/60%60,seconds%60));}
-                if let Some(message)=self.state["message"].as_str().filter(|s|!s.is_empty()){ui.label(message);}
-                if ui.add_enabled(!self.busy,egui::Button::new("Refresh status")).clicked(){self.command("status",json!({}));}
-                ui.separator();toggle(ui,&mut self.now,"Sleep Now");ui.add_enabled_ui(!self.now,|ui|{time_fields(ui,"Sleep at",&mut self.sh,&mut self.sm,&mut self.sp);});time_fields(ui,"Wake up at",&mut self.wh,&mut self.wm,&mut self.wp);
-                ui.add_enabled_ui(!self.now,|ui|{ui.label("Repeat on sleep-start days");egui::Grid::new("repeat_days").num_columns(2).spacing([20.,12.]).show(ui,|ui|{for(i,day)in["Mon","Tue","Wed","Thu","Fri","Sat","Sun"].iter().enumerate(){toggle(ui,&mut self.days[i],day);if i%2==1{ui.end_row();}}});});
-                ui.add_enabled_ui(online&&!self.busy,|ui|{
-                    if ui.add(egui::Button::new("Apply Schedule").min_size(Vec2::new(ui.available_width(),48.))).clicked(){let p=self.configuration();if let Err(e)=validate_operation("schedule",&p){self.error=e.to_string();}else{self.confirm=Some(("schedule".into(),p));}}
-                    ui.horizontal_wrapped(|ui|{for(op,label)in[(if status=="paused"{"resume"}else{"pause"},if status=="paused"{"Resume"}else{"Pause"}),("cancel","Remove"),("logs","Logs")]{if ui.button(label).clicked(){if op=="logs"{self.command(op,json!({"limit":50}));}else{self.confirm=Some((op.into(),json!({})));}}}});
-                });
-                if !self.logs.is_empty(){egui::CollapsingHeader::new("Activity logs").default_open(true).show(ui,|ui|{ui.add(egui::TextEdit::multiline(&mut self.logs).desired_rows(10).interactive(false));});}
-            }
-            ui.add_space(30.);
-        });});
-        if let Some((op, payload)) = self.confirm.clone() {
-            egui::Window::new("Confirm remote action")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.label(if op == "schedule" && payload["now"] == true {
-                        "This will put your laptop to sleep in about 5 seconds after verifying RTC."
-                    } else {
-                        "Apply this change to your laptop?"
-                    });
-                    ui.label(&op);
-                    if op == "schedule" {
-                        ui.label(format!(
-                            "Sleep: {} · Wake: {}",
-                            payload["sleep_time"], payload["wake_time"]
-                        ));
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button("Cancel").clicked() {
-                            self.confirm = None;
-                        }
-                        if ui.button("Confirm").clicked() {
-                            self.confirm = None;
-                            self.command(&op, payload);
-                        }
-                    });
-                });
-        }
+        self.render(ctx);
         #[cfg(debug_assertions)]
         {
             *CONNECTION_TEST_STATE
@@ -1047,7 +902,10 @@ pub fn android_main(app: AndroidApp) {
     android_logger::init_once(
         android_logger::Config::default().with_max_level(log::LevelFilter::Warn),
     );
-    *ACTIVITY.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(app.clone());
+    *ACTIVITY
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(app.clone());
     let options = eframe::NativeOptions {
         android_app: Some(app),
         renderer: eframe::Renderer::Glow,

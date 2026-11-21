@@ -70,6 +70,7 @@ public final class MainActivity extends NativeActivity {
         else super.onActivityResult(request, result, data);
     }
     public String libraryDirectory() { return getApplicationInfo().nativeLibraryDir; }
+    public String appVersion() { return BuildConfig.VERSION_NAME; }
     /** Public Android APIs work for app UIDs where Go's NETLINK_ROUTE is denied. */
     public String networkSnapshot() {
         android.net.ConnectivityManager manager = (android.net.ConnectivityManager)getSystemService(CONNECTIVITY_SERVICE);
