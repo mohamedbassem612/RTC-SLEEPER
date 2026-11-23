@@ -1,4 +1,5 @@
 use anyhow::{bail, ensure, Context, Result};
+mod provisioning;
 use base64::Engine as _;
 use rtc_remote_core::{tailnet::TailNode, *};
 use serde_json::{json, Value};
@@ -136,8 +137,10 @@ fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
         .write(true)
         .create(true)
         .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
         .open(&temp)?;
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
@@ -262,13 +265,21 @@ fn main() -> Result<()> {
     if args.first().map(String::as_str) != Some("serve") {
         let op = args.first().map(String::as_str).unwrap_or("status");
         ensure!(
-            ["status", "login", "logout", "pair", "regenerate", "revoke", "devices", "block", "allow", "remove", "enable", "disable"].contains(&op),
-            "Use serve | status | login | logout | pair | regenerate | revoke | devices | block ID | allow ID | remove ID | enable | disable"
+            ["status", "login", "logout", "pair", "regenerate", "revoke", "devices", "block", "allow", "remove", "enable", "disable", "provisioning", "configure-provisioning", "forget-provisioning"].contains(&op),
+            "Use serve | status | login | logout | pair | regenerate | revoke | devices | block ID | allow ID | remove ID | enable | disable | provisioning | configure-provisioning (JSON on stdin) | forget-provisioning"
         );
         let mut stream = UnixStream::connect(&socket)
             .context("Remote service is not running. Start rtc-sleeper-remote serve")?;
-        stream.set_read_timeout(Some(Duration::from_secs(8)))?;
-        let out = exchange(&mut stream, &json!({"op":op,"id":args.get(1)}))?;
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        let mut request = json!({"op":op,"id":args.get(1)});
+        if op == "configure-provisioning" {
+            let mut bytes = Vec::new();
+            std::io::stdin().take(8193).read_to_end(&mut bytes)?;
+            ensure!(bytes.len() <= 8192, "Provisioning settings are too large");
+            request["config"] = serde_json::from_slice(&bytes)
+                .map_err(|_| anyhow::anyhow!("Invalid phone sign-in settings JSON"))?;
+        }
+        let out = exchange(&mut stream, &request)?;
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
@@ -296,7 +307,9 @@ fn main() -> Result<()> {
             Err(e) => {
                 // Do not crash-loop on a damaged file: keep it aside and start clean.
                 let backup = store_path.with_extension(format!("corrupt-{}", now()));
-                eprintln!("Stored pairings unreadable ({e}); moved to {backup:?}. Pair phones again.");
+                eprintln!(
+                    "Stored pairings unreadable ({e}); moved to {backup:?}. Pair phones again."
+                );
                 std::fs::rename(&store_path, &backup)?;
                 Store::default()
             }
@@ -305,7 +318,11 @@ fn main() -> Result<()> {
         Store::default()
     };
     // Pairing codes from older versions never expired. Drop them.
-    if store.pairing.as_ref().is_some_and(|t| t.expires > now() + PAIR_TTL + 60) {
+    if store
+        .pairing
+        .as_ref()
+        .is_some_and(|t| t.expires > now() + PAIR_TTL + 60)
+    {
         store.pairing = None;
     }
     let server = Arc::new(Mutex::new(Server {
@@ -340,10 +357,12 @@ fn main() -> Result<()> {
     }
     let local = UnixListener::bind(&socket)?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    let provisioner = Arc::new(Mutex::new(provisioning::Provisioner::load(&dir, mock)?));
     {
         let server = server.clone();
         let node = node.clone();
         let store_path = store_path.clone();
+        let provisioner = provisioner.clone();
         std::thread::spawn(move || {
             for stream in local.incoming().flatten() {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -351,6 +370,7 @@ fn main() -> Result<()> {
                 let server = server.clone();
                 let node = node.clone();
                 let store_path = store_path.clone();
+                let provisioner = provisioner.clone();
                 std::thread::spawn(move || {
                     reply(stream, &LOCAL_CONNECTIONS, 8, |r| {
                         let op = r["op"].as_str().unwrap_or("").to_string();
@@ -358,11 +378,26 @@ fn main() -> Result<()> {
                             Ok(if let Some(node) = &node {
                                 node.status()?
                             } else {
-                                json!({"BackendState":"Running","TailscaleIPs":["10.0.2.2"],"demo":true})
+                                json!({"BackendState":"Running","TailscaleIPs":["10.0.2.2"],"CurrentTailnet":{"StableID":"mock-tailnet","Name":"mock-tailnet"},"demo":true})
                             })
                         };
                         match op.as_str() {
                             "status" => status(),
+                            "provisioning" => Ok(lock(&provisioner).summary(&status()?)),
+                            "configure-provisioning" | "forget-provisioning" => {
+                                let mut p = lock(&provisioner);
+                                let result = if op == "configure-provisioning" {
+                                    p.configure(&r["config"], &status()?)?
+                                } else {
+                                    let pending = p.retire(true)?;
+                                    json!({"configured":false,"enrollment_revoke_pending":pending})
+                                };
+                                let mut s = lock(&server);
+                                let before = serde_json::to_vec(&s.store)?;
+                                s.store.pairing = None;
+                                persist(&store_path, &s.store, &before)?;
+                                Ok(result)
+                            }
                             "devices" => {
                                 let s = lock(&server);
                                 Ok(
@@ -389,7 +424,10 @@ fn main() -> Result<()> {
                                     }
                                 }
                                 persist(&store_path, &s.store, &before)?;
-                                Ok(json!({"updated":true}))
+                                drop(s);
+                                let pending =
+                                    op == "disable" && lock(&provisioner).retire(false)?;
+                                Ok(json!({"updated":true,"enrollment_revoke_pending":pending}))
                             }
                             "login" => {
                                 node.as_ref().context("Mock does not need login")?.login()?;
@@ -405,7 +443,11 @@ fn main() -> Result<()> {
                                 s.store.pairing = None;
                                 s.store.blocked.clear();
                                 persist(&store_path, &s.store, &before)?;
-                                Ok(json!({"message":"Signed out; paired phones were cleared"}))
+                                drop(s);
+                                let pending = lock(&provisioner).retire(true)?;
+                                Ok(
+                                    json!({"message":"Signed out; paired phones and phone sign-in authorization were cleared","enrollment_revoke_pending":pending}),
+                                )
                             }
                             "revoke" => {
                                 let mut s = lock(&server);
@@ -414,10 +456,13 @@ fn main() -> Result<()> {
                                 s.store.pairing = None;
                                 s.store.blocked.clear();
                                 persist(&store_path, &s.store, &before)?;
-                                Ok(json!({"revoked":true}))
+                                drop(s);
+                                let pending = lock(&provisioner).retire(false)?;
+                                Ok(json!({"revoked":true,"enrollment_revoke_pending":pending}))
                             }
                             "pair" | "regenerate" => {
                                 let status = status()?;
+                                let mut provisioner = lock(&provisioner);
                                 let ip: Ipv4Addr = status["TailscaleIPs"]
                                     .as_array()
                                     .and_then(|v| {
@@ -427,6 +472,7 @@ fn main() -> Result<()> {
                                     })
                                     .context("Sign in to Tailscale before pairing")?;
                                 let mut s = lock(&server);
+                                ensure!(!s.store.remote_disabled || !provisioner.configured(), "Remote access is off; enable it on the laptop before generating a phone sign-in code");
                                 let before = serde_json::to_vec(&s.store)?;
                                 let t = now();
                                 if op == "regenerate"
@@ -436,10 +482,28 @@ fn main() -> Result<()> {
                                 {
                                     s.store.pairing = Some(PairTicket::new(ip, port));
                                 }
-                                let ticket = s.store.pairing.as_ref().unwrap();
-                                let out = json!({"uri":ticket.uri()?,"phrase":ticket.phrase()?,"expires":ticket.expires,"qr_png":base64::engine::general_purpose::STANDARD.encode(ticket.qr_png()?)});
+                                let ticket = s.store.pairing.as_ref().unwrap().clone();
                                 persist(&store_path, &s.store, &before)?;
-                                Ok(out)
+                                drop(s);
+                                let code = provisioner.code(&ticket, &status)?;
+                                let s = lock(&server);
+                                ensure!(
+                                    (!s.store.remote_disabled || !provisioner.configured())
+                                        && s.store
+                                            .pairing
+                                            .as_ref()
+                                            .is_some_and(|p| same(&p.secret, &ticket.secret)),
+                                    "Pairing settings changed; request a fresh code"
+                                );
+                                drop(s);
+                                let (uri, phrase, png, enrollment) = if let Some(code) = code {
+                                    (code.uri()?, code.phrase()?, code.qr_png()?, true)
+                                } else {
+                                    (ticket.uri()?, ticket.phrase()?, ticket.qr_png()?, false)
+                                };
+                                Ok(
+                                    json!({"uri":uri,"phrase":phrase,"expires":ticket.expires,"enrollment":enrollment,"qr_png":base64::engine::general_purpose::STANDARD.encode(png)}),
+                                )
                             }
                             _ => bail!("Unknown local operation"),
                         }
@@ -453,11 +517,34 @@ fn main() -> Result<()> {
         server: &Arc<Mutex<Server<Unused>>>,
         laptop: &Arc<Mutex<Laptop>>,
         store_path: &Path,
+        provisioner: &Arc<Mutex<provisioning::Provisioner>>,
     ) {
-        let (server, laptop, store_path) = (server.clone(), laptop.clone(), store_path.to_path_buf());
+        let (server, laptop, store_path) =
+            (server.clone(), laptop.clone(), store_path.to_path_buf());
+        let provisioner = provisioner.clone();
         std::thread::spawn(move || {
             reply(stream, &REMOTE_CONNECTIONS, 32, |r| {
-                serve_remote(&server, &laptop, &store_path, r)
+                let pairing_secret = if r["op"] == "pair" {
+                    r["code"]
+                        .as_str()
+                        .and_then(|code| PairTicket::parse(code, lock(&server).allow_demo).ok())
+                        .map(|t| t.secret)
+                } else {
+                    None
+                };
+                let result = serve_remote(&server, &laptop, &store_path, r);
+                if result.is_ok() {
+                    if let Some(secret) = pairing_secret {
+                        let p = provisioner.clone();
+                        // Return the session promptly even if control-plane cleanup is slow.
+                        std::thread::spawn(move || {
+                            if lock(&p).paired(&secret).is_err() {
+                                eprintln!("Unused phone enrollment key could not be revoked; it expires within 15 minutes");
+                            }
+                        });
+                    }
+                }
+                result
             })
         });
     }
@@ -465,7 +552,7 @@ fn main() -> Result<()> {
         let listener = node.listen(port)?;
         loop {
             match node.accept(listener) {
-                Ok(stream) => handle(stream, &server, &laptop, &store_path),
+                Ok(stream) => handle(stream, &server, &laptop, &store_path, &provisioner),
                 Err(e) => {
                     eprintln!("{e}");
                     std::thread::sleep(Duration::from_secs(1));
@@ -475,7 +562,7 @@ fn main() -> Result<()> {
     } else {
         for stream in TcpListener::bind(("127.0.0.1", port))?.incoming().flatten() {
             stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-            handle(stream, &server, &laptop, &store_path);
+            handle(stream, &server, &laptop, &store_path, &provisioner);
         }
     }
     Ok(())

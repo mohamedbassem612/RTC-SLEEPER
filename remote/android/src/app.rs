@@ -6,6 +6,7 @@ use jni::{
     JNIEnv, JavaVM,
 };
 use rtc_remote_core::cache::{merge_history, PhoneCache, MAX_HISTORY};
+use rtc_remote_core::enrollment::ConnectionCode;
 use rtc_remote_core::presence::{
     dur, network_phase, presence, schedule_label, sleep_entry, sleeping_until, NetworkPhase,
     NETWORK_STARTING,
@@ -219,6 +220,7 @@ struct Mobile {
     last_saved: Instant,
     last_form: Value,
     phrase: String,
+    pending_pair: bool,
     error: String,
     logs: String,
     now: bool,
@@ -337,6 +339,7 @@ impl Mobile {
             last_saved: Instant::now(),
             last_form: json!(null),
             phrase: String::new(),
+            pending_pair: false,
             error: String::new(),
             logs: String::new(),
             now: false,
@@ -533,13 +536,14 @@ impl Mobile {
         if self.busy {
             return;
         }
-        let ticket = match PairTicket::parse(&self.phrase, cfg!(debug_assertions)) {
+        let code = match ConnectionCode::parse(&self.phrase, cfg!(debug_assertions)) {
             Ok(t) => t,
             Err(e) => {
                 self.error = e.to_string();
                 return;
             }
         };
+        let ticket = &code.pairing;
         self.demo = cfg!(debug_assertions)
             && (ticket.ip.is_loopback() || ticket.ip == std::net::Ipv4Addr::new(10, 0, 2, 2));
         let temp = Session {
@@ -549,15 +553,40 @@ impl Mobile {
             port: ticket.port,
         };
         let name = java_string("deviceName", None).unwrap_or_else(|_| "Android phone".into());
-        let r = json!({"op":"pair","code":self.phrase,"device":name});
+        // Do not send the Tailscale enrollment key in the application pairing RPC.
+        let pairing_uri = match ticket.uri() {
+            Ok(uri) => uri,
+            Err(_) => {
+                self.error = "Invalid pairing code".into();
+                return;
+            }
+        };
+        let r = json!({"op":"pair","code":pairing_uri,"device":name});
         let node = self.node.clone();
         let demo = self.demo;
         let tx = self.tx.clone();
         self.busy = true;
+        self.error.clear();
+        self.open_when_ready = false;
         std::thread::spawn(move || {
-            let result = prepare_network(&node, demo, &tx)
-                .and_then(|_| call(node, &temp, &r, demo))
-                .and_then(|v| Ok(serde_json::from_value(v)?));
+            let result = (|| -> Result<()> {
+                if code.auth_key.is_some() && !demo {
+                    let n = node
+                        .as_ref()
+                        .context("Private network is still starting; try again shortly")?;
+                    n.update_android_network(&java_string("networkSnapshot", None)?)?;
+                    n.enroll_and_wait(
+                        code.auth_key.as_deref(),
+                        Duration::from_secs(55),
+                        |status| {
+                            let _ = tx.send(Message::NetworkInfo(status));
+                        },
+                    )?;
+                }
+                prepare_network(&node, demo, &tx)
+            })()
+            .and_then(|_| call(node, &temp, &r, demo))
+            .and_then(|v| Ok(serde_json::from_value(v)?));
             let _ = tx.send(match result {
                 Ok(session) => Message::Paired(session),
                 Err(e) => Message::Error(e.to_string(), transient(&e), false),
@@ -649,6 +678,7 @@ impl Mobile {
                 }
                 Message::Paired(session) => {
                     self.busy = false;
+                    self.pending_pair = false;
                     match serde_json::to_string(&session)
                         .ok()
                         .and_then(|s| java_string("storeSession", Some(&s)).ok())
@@ -849,7 +879,12 @@ impl eframe::App for Mobile {
                 }
             } else {
                 self.phrase = code;
+                self.pending_pair = !self.phrase.trim().is_empty();
             }
+        }
+        if self.pending_pair && !self.busy && self.node.is_some() {
+            self.pending_pair = false;
+            self.pair();
         }
         // Silent refresh: never while an action is running or a confirmation is open.
         let form = self.form_value();

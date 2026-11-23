@@ -362,7 +362,13 @@ impl Mobile {
                 egui::ScrollArea::vertical()
                     .id_salt(format!("page_{}", self.screen as usize))
                     .show(ui, |ui| {
-                        ui.set_max_width(ui.available_width().min(560.));
+                        // Android's native-activity backend can report the
+                        // viewport in physical pixels while egui lays out in
+                        // density-independent points.  Keep the mobile
+                        // content column within the 480px emulator viewport
+                        // (240dpi = 1.5x), instead of allowing the desktop
+                        // 560pt cap to render wider than the screen.
+                        ui.set_max_width(ui.available_width().min(320.));
                         if self.demo {
                             ui.colored_label(YELLOW, "TEST MODE · Simulated laptop");
                         }
@@ -412,8 +418,8 @@ impl Mobile {
         });
         card(ui, |ui| {
             for (n, t) in [
-                ("1", "Sign in to Tailscale"),
-                ("2", "Scan the QR code from your laptop"),
+                ("1", "Scan the QR code or enter the phrase from your laptop"),
+                ("2", "Your phone signs in and pairs automatically"),
                 ("3", "Approve the connection on your laptop"),
             ] {
                 ui.horizontal_wrapped(|ui| {
@@ -423,20 +429,7 @@ impl Mobile {
             }
         });
         let phase = network_phase(self.network["BackendState"].as_str().unwrap_or("Starting"));
-        if phase != NetworkPhase::Running {
-            if button(
-                ui,
-                if self.node.is_none() {
-                    "Connect Private Network"
-                } else {
-                    "Sign in to Tailscale"
-                },
-                false,
-            ) {
-                self.screen = Screen::Settings;
-                self.settings_section = 1;
-            }
-        } else {
+        if phase == NetworkPhase::Running {
             ui.colored_label(GREEN, "● Tailscale connected");
         }
         if button(ui, "Scan QR Code", true) {
@@ -447,7 +440,7 @@ impl Mobile {
         }
         if self.alternative_pairing {
             card(ui, |ui| {
-                ui.label("On your laptop: Settings → Remote Control → Show QR / pairing phrase.");
+                ui.label("On your laptop: Settings → Remote Control → set up Phone Sign-in, then show the QR / phrase. No email sign-in is needed on this phone.");
                 if button(ui, "Enter Pairing Phrase", false) {
                     self.adapter("enterPhrase");
                 }
@@ -457,6 +450,10 @@ impl Mobile {
                         .desired_width(f32::INFINITY)
                         .desired_rows(4),
                 );
+                if button(ui, "Legacy code: Tailscale settings", false) {
+                    self.screen = Screen::Settings;
+                    self.settings_section = 1;
+                }
             });
         }
         if !self.phrase.is_empty() && !self.busy && button(ui, "Pair Laptop", true) {
