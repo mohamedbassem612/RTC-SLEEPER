@@ -841,7 +841,7 @@ void Window::logsDialog() {
 }
 // Runs rtc-sleeper-remote without blocking the event loop. When `blocker` is given it is
 // disabled meanwhile; pass nullptr for silent background refreshes that must not flicker.
-QJsonObject Window::remoteRequest(QWidget *blocker, const QString &op, const QString &id, const QJsonObject &input) {
+QJsonObject Window::remoteRequest(QWidget *blocker, const QString &op, const QString &id) {
     auto executable = QStandardPaths::findExecutable("rtc-sleeper-remote");
     if (executable.isEmpty())
         executable = QDir::homePath() + "/.local/bin/rtc-sleeper-remote";
@@ -858,13 +858,8 @@ QJsonObject Window::remoteRequest(QWidget *blocker, const QString &op, const QSt
     if (blocker)
         blocker->setEnabled(false);
     p.start(executable, arguments);
-    if (!input.isEmpty()) {
-        // Administrative credentials travel over stdin, never process arguments.
-        p.write(QJsonDocument(input).toJson(QJsonDocument::Compact));
-        p.closeWriteChannel();
-    }
     if (p.state() != QProcess::NotRunning) {
-        timeout.start(31000);
+        timeout.start(9000);
         loop.exec();
     }
     if (blocker)
@@ -892,8 +887,6 @@ void Window::remoteDialog() {
     auto *status = label("", "muted");
     status->setWordWrap(true);
     l->addWidget(status);
-    auto *phoneSetup = button(text("Phone Sign-in setup", "إعداد تسجيل دخول الهاتف"));
-    l->addWidget(phoneSetup);
     auto *generate = button(text("Show QR / pairing phrase", "عرض QR / عبارة الاقتران"), "primary");
     l->addWidget(generate);
     auto *qr = new QLabel;
@@ -947,18 +940,13 @@ void Window::remoteDialog() {
     QString currentPhrase;
     qint64 codeExpires = 0;
     bool inRequest = false;
-    auto request = [&](const QString &op, const QString &id = QString(), const QJsonObject &input = QJsonObject(), QWidget *blocker = nullptr) {
+    auto request = [&](const QString &op, const QString &id = QString()) {
         struct Guard {
             bool &flag;
             explicit Guard(bool &f) : flag(f) { flag = true; }
             ~Guard() { flag = false; }
         } guard(inRequest);
-        auto result = remoteRequest(blocker ? blocker : &d, op, id, input);
-        if (result["enrollment_revoke_pending"].toBool()) {
-            codeInfo->setText(text("Laptop access was updated, but the previous Tailscale device key could not be revoked online. It expires within 15 minutes and does not grant app control.",
-                                  "تم تحديث صلاحية التحكم على اللابتوب، لكن تعذر إلغاء مفتاح جهاز Tailscale عبر الإنترنت. ينتهي خلال 15 دقيقة ولا يمنح التحكم في التطبيق."));
-        }
-        return result;
+        return remoteRequest(&d, op, id);
     };
     auto update = [&] {
         try {
@@ -976,12 +964,6 @@ void Window::remoteDialog() {
             generate->setEnabled(ready);
             regenerate->setEnabled(ready);
             auto access = request("devices");
-            auto provisioning = request("provisioning");
-            if (!provisioning["error"].isNull()) status->setText(provisioning["error"].toString());
-            if (ready && !provisioning["ready"].toBool()) {
-                status->setText(status->text() + text(" Set up Phone Sign-in here to let the phone connect without entering an email.",
-                    " جهّز تسجيل دخول الهاتف هنا ليتم الاتصال بدون إدخال الإيميل على الموبايل."));
-            }
             enabled->setChecked(access["enabled"].toBool());
             accessLabel->setText(access["enabled"].toBool() ? text("Remote access: ON", "التحكم عن بعد: مفعّل") : text("Remote access: OFF", "التحكم عن بعد: متوقف"));
             deviceHeading->setText(access["devices"].toArray().isEmpty() ? text("Paired devices — none yet", "الأجهزة المقترنة — لا يوجد بعد") : text("Paired devices", "الأجهزة المقترنة"));
@@ -1022,11 +1004,6 @@ void Window::remoteDialog() {
     auto showPairing = [&](const QString &op) {
         try {
             auto ticket = request(op);
-            instructions->setText(ticket["enrollment"].toBool()
-                ? text("Scan this QR or paste all the words on the phone. It signs in to Tailscale and pairs automatically, without entering an email. The sign-in code lasts 15 minutes and registers one phone. Then choose Allow selected below. If your tailnet requires device approval, also approve the phone in Tailscale on the laptop.",
-                       "امسح QR أو الصق كل الكلمات على الهاتف. يتم تسجيل Tailscale والاقتران تلقائيًا بدون إدخال الإيميل. كود الدخول صالح 15 دقيقة ويسجل هاتفًا واحدًا. بعدها اضغط السماح للجهاز المحدد. لو شبكتك تتطلب موافقة Tailscale، وافق على الهاتف من موقع Tailscale على اللابتوب أيضًا.")
-                : text("Legacy pairing code: sign in to Tailscale on the phone first, then scan or enter these 24 words. To skip phone email sign-in, use Phone Sign-in setup here. This code lasts 15 minutes and pairs one phone. Approve the phone below before control is allowed.",
-                       "كود اقتران قديم: سجّل Tailscale على الهاتف أولًا، ثم امسح QR أو أدخل الـ24 كلمة. لتسجيل الهاتف بدون الإيميل استخدم إعداد تسجيل دخول الهاتف هنا. الكود صالح 15 دقيقة ويقترن به هاتف واحد. وافق على الهاتف بالأسفل للسماح بالتحكم."));
             QPixmap image;
             image.loadFromData(QByteArray::fromBase64(ticket["qr_png"].toString().toUtf8()), "PNG");
             qr->setPixmap(image.scaled(220, 220, Qt::KeepAspectRatio, Qt::FastTransformation));
@@ -1073,72 +1050,6 @@ void Window::remoteDialog() {
     });
     connect(generate, &QPushButton::clicked, &d, [&] {showPairing("pair");});
     connect(regenerate, &QPushButton::clicked, &d, [&] {showPairing("regenerate");});
-    connect(phoneSetup, &QPushButton::clicked, &d, [&] {
-        QDialog setup(&d);
-        setup.setWindowTitle(text("Phone Sign-in", "تسجيل دخول الهاتف"));
-        setup.resize(560, 460);
-        auto *layout = new QVBoxLayout(&setup);
-        auto *explanation = label(text(
-            "One-time laptop setup: create a Tailscale OAuth client with auth_keys write permission and a phone device tag. Allow that tag to reach this laptop on TCP port 48187 in your tailnet policy. Credentials stay on this laptop; QR codes contain only short-lived device keys. Existing phone permissions are preserved.",
-            "إعداد مرة واحدة على اللابتوب: أنشئ OAuth client في Tailscale بصلاحية كتابة auth_keys وtag لأجهزة الهاتف. اسمح لهذا الـtag بالوصول للابتوب على منفذ TCP رقم 48187 في سياسة الشبكة. بيانات التفويض تبقى على اللابتوب؛ الـQR يحمل مفتاح جهاز قصير الصلاحية فقط. صلاحيات الهواتف الموجودة تظل محفوظة."), "muted");
-        explanation->setWordWrap(true);
-        layout->addWidget(explanation);
-        auto *help = button(text("Open Tailscale setup instructions", "فتح تعليمات إعداد Tailscale"));
-        layout->addWidget(help);
-        connect(help, &QPushButton::clicked, &setup, [] { QDesktopServices::openUrl(QUrl("https://tailscale.com/docs/features/oauth-clients")); });
-        auto *clientID = new QLineEdit;
-        auto *clientSecret = new QLineEdit;
-        clientSecret->setEchoMode(QLineEdit::Password);
-        auto *tags = new QLineEdit("tag:rtc-phone");
-        layout->addWidget(label(text("OAuth client ID", "معرّف OAuth client")));
-        layout->addWidget(clientID);
-        layout->addWidget(label(text("OAuth client secret (stored only on this laptop)", "سر OAuth client (يُحفظ على اللابتوب فقط)")));
-        layout->addWidget(clientSecret);
-        layout->addWidget(label(text("Device tags, separated by commas", "وسوم الأجهزة، مفصولة بفواصل")));
-        layout->addWidget(tags);
-        auto *feedback = label("", "muted");
-        feedback->setWordWrap(true);
-        layout->addWidget(feedback);
-        try {
-            auto existing = request("provisioning");
-            if (existing["configured"].toBool()) {
-                feedback->setText(text("Configured for ", "مُعدّ للشبكة ") + existing["tailnet"].toString());
-                QStringList currentTags;
-                for (const auto &tag : existing["tags"].toArray()) currentTags << tag.toString();
-                tags->setText(currentTags.join(", "));
-            }
-        } catch (const std::exception &e) { feedback->setText(e.what()); }
-        auto *actions = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
-        layout->addWidget(actions);
-        auto *forget = button(text("Remove phone sign-in authorization", "حذف تفويض تسجيل دخول الهاتف"));
-        layout->addWidget(forget);
-        connect(actions, &QDialogButtonBox::rejected, &setup, &QDialog::reject);
-        connect(actions, &QDialogButtonBox::accepted, &setup, [&] {
-            QJsonArray deviceTags;
-            for (const auto &tag : tags->text().split(',', Qt::SkipEmptyParts)) deviceTags.append(tag.trimmed());
-            QJsonObject input{{"client_id",clientID->text().trimmed()}, {"client_secret",clientSecret->text().trimmed()}, {"tags",deviceTags}};
-            try {
-                request("configure-provisioning", QString(), input, &setup);
-                clientSecret->clear();
-                setup.accept();
-                clearCode();
-                update();
-                showPairing("pair");
-            } catch (const std::exception &e) { feedback->setText(e.what()); }
-        });
-        connect(forget, &QPushButton::clicked, &setup, [&] {
-            try {
-                auto result = request("forget-provisioning");
-                clearCode();
-                clientSecret->clear();
-                feedback->setText(result["enrollment_revoke_pending"].toBool()
-                    ? text("Local authorization removed. The previous device key could not be revoked online; it expires within 15 minutes. Existing phone permissions are unchanged.", "تم حذف التفويض المحلي. تعذر إلغاء مفتاح الجهاز على Tailscale؛ ينتهي خلال 15 دقيقة. صلاحيات الهواتف الموجودة لم تتغير.")
-                    : text("Phone sign-in authorization removed. Existing phones keep their access.", "تم حذف تفويض تسجيل دخول الهاتف. الهواتف الموجودة تحتفظ بصلاحياتها."));
-                update();
-            } catch (const std::exception &e) { feedback->setText(e.what()); }
-        });
-        setup.exec();
-    });
     connect(revoke, &QPushButton::clicked, &d, [&] {
         if (QMessageBox::question(&d, text("Revoke phones?", "إلغاء صلاحية الهواتف؟"),
                                   text("All paired phones will need a new pairing code.",

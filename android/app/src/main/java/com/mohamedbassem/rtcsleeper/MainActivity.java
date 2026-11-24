@@ -54,7 +54,7 @@ public final class MainActivity extends NativeActivity {
     public String enterPhrase() {
         runOnUiThread(() -> {
             android.widget.EditText entry = new android.widget.EditText(this);
-            entry.setHint("Paste all words from your laptop");
+            entry.setHint("24-word pairing phrase");
             entry.setMinLines(4);
             entry.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE | android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
             entry.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
