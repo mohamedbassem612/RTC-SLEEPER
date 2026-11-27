@@ -357,6 +357,7 @@ QJsonObject Engine::control(const QJsonObject &r, qint64 uid) {
             fresh["actor"] = actor;
             fresh["cycle"] = QUuid::createUuid().toString(QUuid::WithoutBraces);
             fresh["trigger"] = QJsonValue::Null;
+            fresh.remove("without_wake");
             fresh["message"] = "";
             fresh["scheduled_at"] = host_.now();
             save(fresh);
@@ -365,7 +366,31 @@ QJsonObject Engine::control(const QJsonObject &r, qint64 uid) {
                                        {"next_sleep", cycle.first},
                                        {"next_wake", cycle.second}});
             s = fresh;
+        } else if (op == "sleep-now") {
+            if (!p.isEmpty())
+                fail("Sleep Now takes no payload.");
+            if (s["status"] != "idle")
+                fail("Remove the existing schedule before sleeping without a wake time.");
+            if (host_.alarm())
+                fail("RTC_CONFLICT: an RTC alarm is already set. Sleep without a wake time was blocked.");
+            auto now = host_.now();
+            s["status"] = "scheduled";
+            s["without_wake"] = true;
+            s["config"] = QJsonValue::Null;
+            s["expected_alarm"] = QJsonValue::Null;
+            s["actual_alarm"] = QJsonValue::Null;
+            s["next_wake"] = QJsonValue::Null;
+            s["next_sleep"] = now + 5;
+            s["scheduled_at"] = now;
+            s["actor"] = actor;
+            s["cycle"] = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            s["trigger"] = QJsonValue::Null;
+            s["message"] = "";
+            event("sleep_without_wake_requested", {{"actor", actor}, {"next_sleep", s["next_sleep"]}});
+            save(s);
         } else if (op == "pause") {
+            if (s["without_wake"] == true)
+                fail("Cancel Sleep Now instead of pausing it.");
             if (!p.isEmpty() ||
                 !QStringList{"scheduled", "conflict", "error"}.contains(s["status"].toString()))
                 fail("No schedule to pause.");
@@ -417,6 +442,7 @@ void Engine::finish(QJsonObject &s, const QString &reason) {
                         ? QDateTime::fromSecsSinceEpoch(s["next_sleep"].toInteger()).date()
                         : QDate();
     auto c = s["config"].toObject();
+    s.remove("without_wake");
     clearOwned(s);
     s["status"] = "idle";
     s["next_sleep"] = QJsonValue::Null;
@@ -478,11 +504,13 @@ void Engine::tick() {
             auto now = host_.now();
             auto deadline = s["next_sleep"].toInteger();
             if (now >= deadline) {
-                if (now - deadline > 60 || now >= s["next_wake"].toInteger() - 15) {
+                const bool withoutWake = s["without_wake"] == true;
+                const auto wake = alarmValue(s["next_wake"]);
+                if (now - deadline > 60 || (!withoutWake && (!wake || now >= *wake - 15))) {
                     finish(s, "missed_sleep");
                     return;
                 }
-                if (host_.alarm() != alarmValue(s["next_wake"]))
+                if (host_.alarm() != (withoutWake ? Alarm{} : wake))
                     fail("RTC changed immediately before suspend.");
                 s["status"] = "sleeping";
                 s["last_sleep_at"] = now;
@@ -562,7 +590,7 @@ void Engine::resumed() {
 void Engine::startup() {
     Lock lock(root_);
     auto s = stateOrRecover();
-    if (s["status"] == "sleeping")
+    if (s["status"] == "sleeping" || (s["status"] == "scheduled" && s["without_wake"] == true))
         finish(s, "engine_restarted");
     else
         save(s);

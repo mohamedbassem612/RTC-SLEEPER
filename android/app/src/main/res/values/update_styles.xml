@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="UpdateDialog" parent="android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">#B78BFF</item>
+        <item name="android:colorBackgroundFloating">#1D1924</item>
+    </style>
+</resources>

@@ -306,7 +306,7 @@ impl<B: Backend> Server<B> {
 pub fn validate_operation(op: &str, p: &Value) -> Result<()> {
     ensure!(p.is_object(), "Payload must be an object");
     match op {
-        "status" | "pause" | "cancel" => {
+        "status" | "pause" | "cancel" | "sleep-now" => {
             ensure!(p.as_object().unwrap().is_empty(), "Unexpected fields")
         }
         "logs" => {

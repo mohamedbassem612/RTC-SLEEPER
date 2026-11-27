@@ -89,6 +89,7 @@ sleep-scheduler logs --limit 30
 sleep-scheduler --actor agent --agent-name Codex --model MODEL_NAME \
   schedule --sleep-at 23:00 --wake-at 07:00 --repeat mon,tue,wed,thu,fri
 
+sleep-scheduler sleep-now  # suspend in about five seconds without an RTC wake alarm
 sleep-scheduler pause
 sleep-scheduler resume
 sleep-scheduler cancel

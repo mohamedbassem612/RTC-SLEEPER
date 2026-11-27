@@ -7,6 +7,8 @@ const GREEN: Color32 = Color32::from_rgb(74, 222, 111);
 const BLUE: Color32 = Color32::from_rgb(78, 171, 255);
 const RED: Color32 = Color32::from_rgb(255, 97, 112);
 const YELLOW: Color32 = Color32::from_rgb(255, 195, 49);
+const ABOUT: usize = 6;
+const UPDATES: usize = 7;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Screen {
@@ -14,6 +16,37 @@ pub(super) enum Screen {
     Schedule,
     History,
     Settings,
+}
+
+#[derive(Default)]
+pub(super) struct PageTransition {
+    page: Option<(Screen, usize)>,
+    motion: Option<(f32, Instant)>,
+}
+
+impl PageTransition {
+    fn position(&mut self, page: (Screen, usize), ctx: &egui::Context) -> (f32, f32) {
+        if let Some(previous) = self.page.replace(page).filter(|old| *old != page) {
+            let direction = if previous.0 == page.0 {
+                if page.1 == 0 || (previous.1 == UPDATES && page.1 == ABOUT) { -1. } else { 1. }
+            } else if (previous.0 as usize) < (page.0 as usize) {
+                1.
+            } else {
+                -1.
+            };
+            self.motion = Some((direction, Instant::now()));
+        }
+        if let Some((direction, started)) = self.motion {
+            let t = (started.elapsed().as_secs_f32() / 0.28).min(1.);
+            if t < 1. {
+                ctx.request_repaint();
+                let remaining = (1. - t).powi(3);
+                return (direction * remaining, 1. - remaining * 0.65);
+            }
+            self.motion = None;
+        }
+        (0., 1.)
+    }
 }
 
 fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
@@ -132,17 +165,19 @@ fn modal(id: &str) -> egui::Modal {
 
 fn next_time(ui: &mut egui::Ui, label: &str, value: Option<&str>) {
     card(ui, |ui| {
-        ui.colored_label(ACCENT, label);
-        if let Some(value) = value {
-            if let Some((date, time)) = value.split_once(',') {
-                ui.heading(time.trim());
-                ui.small(date);
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.colored_label(ACCENT, label);
+            if let Some(value) = value {
+                if let Some((date, time)) = value.split_once(',') {
+                    ui.heading(time.trim());
+                    ui.small(date);
+                } else {
+                    ui.label(value);
+                }
             } else {
-                ui.label(value);
+                ui.label(RichText::new("Not scheduled").size(15.));
             }
-        } else {
-            ui.label("Not scheduled");
-        }
+        });
     });
 }
 
@@ -247,10 +282,16 @@ impl Mobile {
         self.schedule_enabled = self.state["status"] != "paused";
         self.repeat_enabled = self.days.iter().any(|v| *v);
         self.now = immediate;
-        self.screen = Screen::Schedule;
+        if immediate {
+            self.sleep_sheet = true;
+            self.sleep_sheet_drag = 0.;
+        } else {
+            self.screen = Screen::Schedule;
+        }
     }
 
     fn cancel_edit(&mut self) {
+        self.sleep_sheet = false;
         if let Some(f) = self.draft_backup.take() {
             self.sh = f["sh"].as_i64().unwrap_or(11) as i32;
             self.sm = f["sm"].as_i64().unwrap_or(0) as i32;
@@ -270,98 +311,93 @@ impl Mobile {
         egui::TopBottomPanel::top("app_header")
             .frame(egui::Frame::new().fill(Color32::BLACK).inner_margin(16))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if self.screen != Screen::Home
-                        && ui
-                            .add(egui::Button::new("←").min_size(Vec2::splat(44.)))
-                            .clicked()
-                    {
-                        if self.screen == Screen::Schedule {
-                            self.cancel_edit();
-                        } else {
-                            self.screen = Screen::Home;
-                            self.settings_section = 0;
+                let title = match self.screen {
+                    Screen::Home => "RTC-SLEEPER",
+                    Screen::Schedule => "Set Sleep Schedule",
+                    Screen::History => "Sleep History",
+                    Screen::Settings if self.settings_section == ABOUT => "About",
+                    Screen::Settings if self.settings_section == UPDATES => "Updates",
+                    Screen::Settings => "Settings",
+                };
+                ui.label(RichText::new(title).size(21.).strong());
+            });
+        let tabs = [
+            (Screen::Home, "Home", 0),
+            (Screen::Schedule, "Schedule", 1),
+            (Screen::History, "History", 2),
+            (Screen::Settings, "Settings", 3),
+        ];
+        let tabs = if self.session.is_some() {
+            &tabs[..]
+        } else {
+            &[(Screen::Home, "Home", 0), (Screen::Settings, "Settings", 3)]
+        };
+        egui::TopBottomPanel::bottom("navigation")
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(10, 9, 14))
+                    .inner_margin(6),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.x = 4.;
+                ui.columns(tabs.len(), |cols| {
+                    for (ui, &(screen, label, icon)) in cols.iter_mut().zip(tabs) {
+                        let selected = self.screen == screen;
+                        let (rect, response) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 52.),
+                            egui::Sense::click(),
+                        );
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::SelectableLabel, true, selected, label,
+                            )
+                        });
+                        if selected || response.hovered() || response.has_focus() {
+                            ui.painter().rect_filled(rect, 16, Color32::from_rgb(40, 27, 60));
                         }
-                    }
-                    let title = match self.screen {
-                        Screen::Home => "RTC-SLEEPER",
-                        Screen::Schedule => "Set Sleep Schedule",
-                        Screen::History => "Sleep History",
-                        Screen::Settings => "Settings",
-                    };
-                    ui.label(RichText::new(title).size(21.).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(egui::Button::new("...").min_size(Vec2::splat(44.)))
-                            .clicked()
-                        {
+                        let color = if selected { ACCENT } else { MUTED };
+                        navigation_icon(ui, rect, icon, color);
+                        ui.painter().text(
+                            egui::pos2(rect.center().x, rect.top() + 30.),
+                            egui::Align2::CENTER_TOP,
+                            label,
+                            egui::FontId::proportional(13.),
+                            color,
+                        );
+                        if response.clicked() {
+                            if selected {
+                                if screen == Screen::Settings {
+                                    self.settings_section = 0;
+                                }
+                                continue;
+                            }
                             if self.screen == Screen::Schedule {
                                 self.cancel_edit();
                             }
-                            self.screen = Screen::Settings;
-                        }
-                    });
-                });
-            });
-        if self.session.is_some() {
-            egui::TopBottomPanel::bottom("navigation")
-                .frame(
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(10, 9, 14))
-                        .inner_margin(8),
-                )
-                .show(ctx, |ui| {
-                    ui.columns(4, |cols| {
-                        for (i, (screen, label)) in [
-                            (Screen::Home, "Home"),
-                            (Screen::Schedule, "Schedule"),
-                            (Screen::History, "History"),
-                            (Screen::Settings, "Settings"),
-                        ]
-                        .iter()
-                        .enumerate()
-                        {
-                            let selected = self.screen == *screen;
-                            let b = egui::Button::new(
-                                RichText::new(format!("\n{label}"))
-                                    .size(13.)
-                                    .color(if selected { ACCENT } else { MUTED }),
-                            )
-                            .fill(if selected {
-                                Color32::from_rgb(40, 27, 60)
+                            if screen == Screen::Schedule {
+                                self.edit_schedule(false);
                             } else {
-                                Color32::TRANSPARENT
-                            })
-                            .corner_radius(20)
-                            .min_size(Vec2::new(cols[i].available_width(), 54.));
-                            let response = cols[i].add(b);
-                            navigation_icon(
-                                &cols[i],
-                                response.rect,
-                                i,
-                                if selected { ACCENT } else { MUTED },
-                            );
-                            if response.clicked() && !selected {
-                                if self.screen == Screen::Schedule {
-                                    self.cancel_edit();
-                                }
-                                if *screen == Screen::Schedule {
-                                    self.edit_schedule(false);
-                                } else {
-                                    self.screen = *screen;
-                                    self.settings_section = 0;
-                                }
+                                self.screen = screen;
+                                self.settings_section = 0;
                             }
                         }
-                    });
+                    }
                 });
-        }
+            });
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::BLACK).inner_margin(16))
             .show(ctx, |ui| {
+                let section = if self.screen == Screen::Settings { self.settings_section } else { 0 };
+                let (offset, opacity) = self.page_transition.position((self.screen, section), ctx);
+                let page = ui.available_rect_before_wrap();
+                let mut content = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(page.translate(Vec2::new(offset * page.width() * 0.4, 0.))),
+                );
+                content.set_opacity(opacity);
                 egui::ScrollArea::vertical()
-                    .id_salt(format!("page_{}", self.screen as usize))
-                    .show(ui, |ui| {
+                    .id_salt((self.screen as usize, section))
+                    .show(&mut content, |ui| {
                         ui.set_max_width(ui.available_width().min(560.));
                         if self.demo {
                             ui.colored_label(YELLOW, "TEST MODE · Simulated laptop");
@@ -383,6 +419,7 @@ impl Mobile {
                         ui.add_space(16.);
                     });
             });
+        self.sleep_now_sheet(ctx);
         self.confirmation_ui(ctx);
         if self.details_open {
             let response=modal("status_details").show(ctx,|ui| {
@@ -394,12 +431,87 @@ impl Mobile {
                 if let Some(t)=self.data_epoch {ui.label(format!("Last confirmed: {} ago (Unix {t})",dur(now().saturating_sub(t))));}
                 if !self.error.is_empty() {ui.label(&self.error);}
                 if let Some(m)=self.state["message"].as_str() {ui.label(m);}
-                ui.label("Approve or unblock this phone in Settings → Remote Control on your laptop. RTC conflicts and scheduler service problems must be resolved on the laptop.");
+                ui.label("Approve or unblock this phone in Settings > Remote Control on your laptop. RTC conflicts and scheduler service problems must be resolved on the laptop.");
                 if button(ui,"Close",true) {self.details_open=false;}
             });
             if response.should_close() {
                 self.details_open = false;
             }
+        }
+    }
+
+    fn sleep_now_sheet(&mut self, ctx: &egui::Context) {
+        let visible = self.sleep_sheet && self.confirm.is_none();
+        let id = egui::Id::new("sleep_now_sheet");
+        let progress = ctx.animate_bool_with_time(id.with("slide"), visible, 0.24);
+        if progress == 0. || self.confirm.is_some() {
+            return;
+        }
+        let bounds = ctx.content_rect();
+        let width = bounds.width().min(480.);
+        let slide = 1. - (1. - progress).powi(3);
+        let area = egui::Modal::default_area(id)
+            .anchor(
+                egui::Align2::CENTER_BOTTOM,
+                Vec2::new(0., self.sleep_sheet_drag + (1. - slide) * 320.),
+            )
+            .default_width(width)
+            .constrain(false)
+            .fade_in(false);
+        let response = egui::Modal::new(id)
+            .area(area)
+            .backdrop_color(Color32::from_black_alpha((100. * slide) as u8))
+            .frame(egui::Frame::new()
+                .fill(Color32::from_rgb(29, 25, 36))
+                .corner_radius(egui::CornerRadius { nw: 26, ne: 26, sw: 0, se: 0 })
+                .inner_margin(20))
+            .show(ctx, |ui| {
+                ui.set_width(width - 40.);
+                let (handle, drag) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 16.),
+                    egui::Sense::drag(),
+                );
+                ui.painter().rect_filled(
+                    egui::Rect::from_center_size(handle.center(), Vec2::new(40., 4.)),
+                    2,
+                    MUTED,
+                );
+                if let Some(delta) = drag.total_drag_delta() {
+                    self.sleep_sheet_drag = delta.y.max(0.);
+                }
+                if drag.drag_stopped() {
+                    if self.sleep_sheet_drag >= 64. {
+                        self.cancel_edit();
+                    } else {
+                        self.sleep_sheet_drag = 0.;
+                    }
+                }
+                egui::ScrollArea::vertical().max_height(bounds.height() * 0.75).show(ui, |ui| {
+                    ui.heading("Sleep Now");
+                    time_fields(ui, "Wake Time", &mut self.wh, &mut self.wm, &mut self.wp);
+                    ui.add_enabled_ui(visible && self.online() && !self.busy, |ui| {
+                        if button(ui, "Continue", true) {
+                            let payload = self.configuration();
+                            if let Err(error) = validate_operation("schedule", &payload) {
+                                self.error = error.to_string();
+                            } else {
+                                self.confirm = Some(("schedule".into(), payload));
+                            }
+                        }
+                        if button(ui, "Sleep Without Wake Time", false) {
+                            self.confirm = Some(("sleep-now".into(), json!({})));
+                        }
+                    });
+                    if !self.online() {
+                        ui.small("Connect to the laptop to continue.");
+                    }
+                    if button(ui, "Cancel Editing", false) {
+                        self.cancel_edit();
+                    }
+                });
+            });
+        if visible && response.should_close() {
+            self.cancel_edit();
         }
     }
 
@@ -437,7 +549,7 @@ impl Mobile {
                 self.settings_section = 1;
             }
         } else {
-            ui.colored_label(GREEN, "● Tailscale connected");
+            ui.colored_label(GREEN, "Tailscale connected");
         }
         if button(ui, "Scan QR Code", true) {
             self.adapter("scanQr");
@@ -447,7 +559,7 @@ impl Mobile {
         }
         if self.alternative_pairing {
             card(ui, |ui| {
-                ui.label("On your laptop: Settings → Remote Control → Show QR / pairing phrase.");
+                ui.label("On your laptop: Settings > Remote Control > Show QR / pairing phrase.");
                 if button(ui, "Enter Pairing Phrase", false) {
                     self.adapter("enterPhrase");
                 }
@@ -515,7 +627,7 @@ impl Mobile {
             ui.colored_label(
                 color,
                 if online {
-                    "● Online · Connected"
+                    "Online · Connected"
                 } else if asleep {
                     "Suspended · Offline (last confirmed schedule)"
                 } else {
@@ -526,7 +638,7 @@ impl Mobile {
         ui.add_space(10.);
         if asleep {
             card(ui, |ui| {
-                ui.label("◷  Scheduled Wake");
+                ui.label("Scheduled Wake");
                 ui.heading(self.state["next_wake_text"].as_str().unwrap_or("Unknown"));
                 if let Some(w) = self.state["next_wake"].as_u64() {
                     ui.label(format!("In {}", dur(w.saturating_sub(now()))));
@@ -538,31 +650,42 @@ impl Mobile {
                 ui.small("The phone cannot confirm live laptop status while it is unreachable. The last confirmed RTC alarm controls scheduled wake.");
             });
         } else {
+            let without_wake = self.state["without_wake"] == true;
             ui.columns(2, |cols| {
                 next_time(
                     &mut cols[0],
-                    "☾  Next Sleep",
-                    self.state["next_sleep_text"].as_str(),
+                    "Next Sleep",
+                    self.state["next_sleep_text"].as_str().or(without_wake.then_some("Sleep Now")),
                 );
                 next_time(
                     &mut cols[1],
-                    "☼  Next Wake",
-                    self.state["next_wake_text"].as_str(),
+                    "Next Wake",
+                    if without_wake { Some("Manual wake") } else { self.state["next_wake_text"].as_str() },
                 );
             });
             ui.add_enabled_ui(online && !self.busy, |ui| {
-                if button(ui, "☾  Sleep Now", true) {
+                if button(ui, "Sleep Now", true) {
                     self.edit_schedule(true);
                 }
             });
             ui.columns(2, |cols| {
+                for col in cols.iter_mut() {
+                    col.spacing_mut().button_padding.x = 8.;
+                }
                 let paused = self.state["status"] == "paused";
+                let cancel_sleep = without_wake;
                 cols[0].add_enabled_ui(
                     online && !self.busy && self.state["status"] != "idle",
                     |ui| {
-                        if button(ui, if paused { "Resume" } else { "Pause Schedule" }, false) {
-                            self.confirm =
-                                Some((if paused { "resume" } else { "pause" }.into(), json!({})));
+                        let (label, operation) = if cancel_sleep {
+                            ("Cancel Sleep", "cancel")
+                        } else if paused {
+                            ("Resume", "resume")
+                        } else {
+                            ("Pause Schedule", "pause")
+                        };
+                        if button(ui, label, false) {
+                            self.confirm = Some((operation.into(), json!({})));
                         }
                     },
                 );
@@ -582,7 +705,7 @@ impl Mobile {
             );
             if let Some(c) = self.state["config"].as_object() {
                 ui.label(format!(
-                    "{} → {}",
+                    "{} to {}",
                     clock12(
                         c.get("sleep_time")
                             .and_then(Value::as_str)
@@ -644,80 +767,65 @@ impl Mobile {
 
     fn schedule_ui(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
-            if self.now {
-                ui.heading("Sleep Now");
-                ui.label("Choose the RTC wake time before continuing.");
-            } else {
-                time_fields(
-                    ui,
-                    "☾  Sleep Time",
-                    &mut self.sh,
-                    &mut self.sm,
-                    &mut self.sp,
-                );
-                ui.separator();
-            }
-            time_fields(ui, "☼  Wake Time", &mut self.wh, &mut self.wm, &mut self.wp);
+            time_fields(ui, "Sleep Time", &mut self.sh, &mut self.sm, &mut self.sp);
+            ui.separator();
+            time_fields(ui, "Wake Time", &mut self.wh, &mut self.wm, &mut self.wp);
         });
-        if !self.now {
-            card(ui, |ui| {
-                toggle(ui, &mut self.repeat_enabled, "Repeat");
-                if self.repeat_enabled {
-                    ui.horizontal_wrapped(|ui| {
-                        for (i, label) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-                            .iter()
-                            .enumerate()
+        card(ui, |ui| {
+            toggle(ui, &mut self.repeat_enabled, "Repeat");
+            if self.repeat_enabled {
+                ui.horizontal_wrapped(|ui| {
+                    for (i, label) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+                        .iter()
+                        .enumerate()
+                    {
+                        if ui
+                            .add(
+                                egui::Button::new(*label)
+                                    .fill(if self.days[i] {
+                                        ACCENT
+                                    } else {
+                                        Color32::from_gray(35)
+                                    })
+                                    .min_size(Vec2::new(44., 44.)),
+                            )
+                            .clicked()
                         {
-                            if ui
-                                .add(
-                                    egui::Button::new(*label)
-                                        .fill(if self.days[i] {
-                                            ACCENT
-                                        } else {
-                                            Color32::from_gray(35)
-                                        })
-                                        .min_size(Vec2::new(44., 44.)),
-                                )
-                                .clicked()
-                            {
-                                self.days[i] = !self.days[i];
-                            }
+                            self.days[i] = !self.days[i];
                         }
-                    });
-                    ui.small("Days refer to when sleep starts.");
-                }
-            });
-            if matches!(
-                self.state["status"].as_str(),
-                Some("scheduled" | "paused" | "conflict" | "error")
-            ) {
-                card(ui, |ui| {
-                    toggle(ui, &mut self.schedule_enabled, "Enable Schedule");
+                    }
                 });
+                ui.small("Days refer to when sleep starts.");
             }
+        });
+        if matches!(
+            self.state["status"].as_str(),
+            Some("scheduled" | "paused" | "conflict" | "error")
+        ) {
             card(ui, |ui| {
-                ui.label("Next Execution");
-                ui.label("The laptop validates the next future cycle when you save.");
-                if let Some(t) = self.state["next_sleep_text"].as_str() {
-                    ui.small(format!("Current accepted schedule: {t}"));
-                }
+                toggle(ui, &mut self.schedule_enabled, "Enable Schedule");
             });
         }
+        card(ui, |ui| {
+            ui.label("Next Execution");
+            ui.label("The laptop validates the next future cycle when you save.");
+            if let Some(t) = self.state["next_sleep_text"].as_str() {
+                ui.small(format!("Current accepted schedule: {t}"));
+            }
+        });
         ui.add_enabled_ui(self.online() && !self.busy, |ui| {
             if button(
                 ui,
-                if self.now {
-                    "☾  Sleep Now"
-                } else if !self.schedule_enabled {
+                if !self.schedule_enabled {
                     "Pause Schedule"
                 } else {
-                    "✓  Save Schedule"
+                    "Save Schedule"
                 },
                 true,
             ) {
-                if !self.schedule_enabled && !self.now {
+                if !self.schedule_enabled {
                     self.confirm = Some(("pause".into(), json!({})));
-                } else if self.repeat_enabled && !self.now && !self.days.iter().any(|d| *d) {
+                } else if self.repeat_enabled && !self.days.iter().any(|d| *d) {
                     self.error = "Select at least one repeat day.".into();
                 } else {
                     let mut p = self.configuration();
@@ -730,8 +838,7 @@ impl Mobile {
                     }
                 }
             }
-            if !self.now
-                && matches!(
+            if matches!(
                     self.state["status"].as_str(),
                     Some("scheduled" | "paused" | "conflict" | "error")
                 )
@@ -750,7 +857,7 @@ impl Mobile {
 
     fn history_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            for (i, label) in ["All", "✓ Success", "× Failed"].iter().enumerate() {
+            for (i, label) in ["All", "Success", "Failed"].iter().enumerate() {
                 if ui
                     .selectable_label(self.history_filter == i, *label)
                     .clicked()
@@ -793,13 +900,13 @@ impl Mobile {
                         ACCENT
                     },
                     if failed {
-                        "×  Sleep (Failed)"
+                        "Sleep (Failed)"
                     } else if !complete {
-                        "◷  Sleep (Unconfirmed)"
+                        "Sleep (Unconfirmed)"
                     } else if rec["source"] == "system" {
-                        "☾  Sleep (Manual / System)"
+                        "Sleep (Manual / System)"
                     } else {
-                        "✓  Sleep (Scheduled)"
+                        "Sleep (Scheduled)"
                     },
                 );
                 let (a, b, c) = sleep_entry(rec);
@@ -851,13 +958,13 @@ impl Mobile {
                 ("App", vec![(5, "Advanced", "Logs & saved data")]),
                 (
                     "About",
-                    vec![(6, "About RTC-SLEEPER", "Android remote control")],
+                    vec![(ABOUT, "About RTC-SLEEPER", "Android remote control")],
                 ),
             ] {
                 ui.label(RichText::new(heading).strong());
                 card(ui, |ui| {
                     for (section, title, subtitle) in items {
-                        if button(ui, &format!("{title}    ›"), false) {
+                        if button(ui, title, false) {
                             self.settings_section = section;
                         }
                         ui.small(subtitle);
@@ -866,11 +973,28 @@ impl Mobile {
             }
             return;
         }
-        if button(ui, "← All Settings", false) {
-            self.settings_section = 0;
+        let (parent, back) = if self.settings_section == UPDATES {
+            (ABOUT, "Back to About")
+        } else {
+            (0, "All Settings")
+        };
+        if self.settings_section != ABOUT && button(ui, back, false) {
+            self.settings_section = parent;
             return;
         }
         match self.settings_section {
+            UPDATES => {
+                card(ui, |ui| {
+                    ui.heading("Updates");
+                    ui.label(format!(
+                        "Installed version {}",
+                        java_string("appVersion", None).unwrap_or_else(|_| "Unknown".into())
+                    ));
+                    if button(ui, "Check for Updates", true) {
+                        self.adapter("showUpdates");
+                    }
+                });
+            }
             1 => {
                 card(ui, |ui| {
                     ui.heading("Tailscale");
@@ -932,7 +1056,7 @@ impl Mobile {
                             self.screen = Screen::Home;
                         }
                     }
-                    ui.small("Device approval and remote-access permissions are managed on the laptop in Settings → Remote Control.");
+                    ui.small("Device approval and remote-access permissions are managed on the laptop in Settings > Remote Control.");
                 });
             }
             5 => {
@@ -953,7 +1077,7 @@ impl Mobile {
                     ui.small("Clears local schedules, cached status, history and logs. Pairing and the laptop's actual schedule are retained.");
                 });
             }
-            _ => {
+            ABOUT => {
                 card(ui, |ui| {
                     ui.heading("RTC-SLEEPER");
                     hero(ui, "sleep", ACCENT);
@@ -962,9 +1086,29 @@ impl Mobile {
                         "Version {}",
                         java_string("appVersion", None).unwrap_or_else(|_| "Unknown".into())
                     ));
+                    if button(ui, "Updates", false) {
+                        self.settings_section = UPDATES;
+                    }
                     ui.small("Encrypted private networking with Tailscale. Hardware wake depends on the laptop's firmware.");
                 });
+                card(ui, |ui| {
+                    ui.heading("Developer");
+                    ui.label("Bassem");
+                    if button(ui, "GitHub · @mohamedbassem612", false) {
+                        self.open_about_link("https://github.com/mohamedbassem612");
+                    }
+                    if button(ui, "RTC Sleeper on GitHub", false) {
+                        self.open_about_link("https://github.com/mohamedbassem612/RTC-SLEEPER");
+                    }
+                });
             }
+            _ => {}
+        }
+    }
+
+    fn open_about_link(&mut self, url: &str) {
+        if let Err(error) = java_string("openBrowser", Some(url)) {
+            self.error = error.to_string();
         }
     }
 
@@ -983,7 +1127,7 @@ impl Mobile {
                 0,
             ))
         } else if e.contains("laptop approval") || e.contains("device access is blocked") {
-            Some(("Awaiting Approval / Device Blocked","This phone needs approval or has been blocked. Check Settings → Remote Control on the laptop.","Show Instructions",false,0))
+            Some(("Awaiting Approval / Device Blocked","This phone needs approval or has been blocked. Check Settings > Remote Control on the laptop.","Show Instructions",false,0))
         } else if self.state["engine_running"] == false {
             Some((
                 "Scheduler Stopped",
@@ -1100,7 +1244,7 @@ impl Mobile {
                     } else {
                         YELLOW
                     },
-                    RichText::new(format!("⚠  {title}")).strong(),
+                    RichText::new(title).strong(),
                 );
                 ui.label(text);
                 if !online {
@@ -1147,9 +1291,11 @@ impl Mobile {
             return;
         };
         let (title,message,label)=match op.as_str() {
+            "sleep-now"=>("Sleep Without Wake Time?","The laptop will suspend in about five seconds. Wake it manually when you need it again.","Sleep Now"),
             "schedule" if payload["now"]==true=>("Sleep Now?","Your laptop will enter sleep mode in approximately 5 seconds. Continue?","Sleep Now"),
             "schedule"=>("Save Schedule?","Apply these sleep and wake times to your laptop?","Save"),
             "pause"=>("Pause Schedule?","Pausing the schedule will also cancel its scheduled RTC wake alarm.","Pause"),
+            "cancel" if self.state["without_wake"] == true=>("Cancel Sleep?","Stop the current Sleep Now request?","Cancel Sleep"),
             "cancel"=>("Remove Schedule?","Remove the current schedule and its associated wake alarm?","Remove"),
             "forget"=>("Forget Laptop?","Remove this laptop from your phone? Access on the laptop must be revoked separately.","Forget"),
             "clear"=>("Clear Saved Data?","Delete locally saved schedules, history, and logs?","Clear Data"),
@@ -1205,6 +1351,7 @@ impl Mobile {
                             }
                             self.command(&op, payload.clone());
                             self.draft_backup = None;
+                            self.sleep_sheet = false;
                             self.screen = Screen::Home;
                         }
                     }

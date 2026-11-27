@@ -23,6 +23,7 @@ use std::{
 
 static INPUT: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 static ACTIVITY: OnceLock<Mutex<Option<AndroidApp>>> = OnceLock::new();
+static WINDOW_INSETS: Mutex<[i32; 4]> = Mutex::new([0; 4]);
 #[cfg(debug_assertions)]
 static NETWORK_TEST_STATE: OnceLock<Mutex<String>> = OnceLock::new();
 #[cfg(debug_assertions)]
@@ -88,6 +89,20 @@ fn activity() -> Result<AndroidApp> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
         .context("Activity unavailable")
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_mohamedbassem_rtcsleeper_MainActivity_nativeSetInsets(
+    _: JNIEnv,
+    _: JObject,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) {
+    *WINDOW_INSETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = [left, top, right, bottom];
 }
 
 #[no_mangle]
@@ -202,6 +217,9 @@ struct Mobile {
     banner: Option<(String, Instant)>,
     screen: ui::Screen,
     settings_section: usize,
+    page_transition: ui::PageTransition,
+    sleep_sheet: bool,
+    sleep_sheet_drag: f32,
     history_filter: usize,
     alternative_pairing: bool,
     details_open: bool,
@@ -323,6 +341,9 @@ impl Mobile {
             banner: None,
             screen: ui::Screen::Home,
             settings_section: 0,
+            page_transition: ui::PageTransition::default(),
+            sleep_sheet: false,
+            sleep_sheet_drag: 0.,
             history_filter: 0,
             alternative_pairing: false,
             details_open: false,
@@ -821,6 +842,19 @@ fn time_fields(ui: &mut egui::Ui, name: &str, h: &mut i32, m: &mut i32, pm: &mut
     });
 }
 impl eframe::App for Mobile {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        let [left, top, right, bottom] = *WINDOW_INSETS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let scale = input.viewport().native_pixels_per_point.unwrap_or(1.) * ctx.zoom_factor();
+        input.safe_area_insets = Some(egui::SafeAreaInsets(egui::epaint::MarginF32 {
+            left: left as f32 / scale,
+            top: top as f32 / scale,
+            right: right as f32 / scale,
+            bottom: bottom as f32 / scale,
+        }));
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.messages();
         let inputs = INPUT

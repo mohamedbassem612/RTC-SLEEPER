@@ -2,11 +2,15 @@ package com.mohamedbassem.rtcsleeper;
 
 import android.app.NativeActivity;
 import android.content.Intent;
+import android.graphics.Insets;
+import android.os.Build;
 import android.os.Bundle;
 import android.net.Uri;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
+import android.view.View;
+import android.view.WindowInsets;
 import com.google.zxing.integration.android.IntentIntegrator;
 import com.google.zxing.integration.android.IntentResult;
 import java.nio.charset.StandardCharsets;
@@ -16,10 +20,12 @@ import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
-/** Android camera/Keystore adapter only. UI, protocol and transport are Rust. */
+/** Android platform adapter. UI, protocol and transport are Rust. */
 public final class MainActivity extends NativeActivity {
     static { System.loadLibrary("rtc_sleeper_android"); }
+    private AppUpdates updates;
     private native void nativeScan(String code);
+    private native void nativeSetInsets(int left, int top, int right, int bottom);
     // Implemented only in debug Rust binaries; no credentials are returned.
     public native String nativeNetworkTestState();
     public native String nativeConnectionTestState();
@@ -32,9 +38,38 @@ public final class MainActivity extends NativeActivity {
             throw new IllegalStateException("Cannot initialize native private storage", ex);
         }
         super.onCreate(state);
-        getWindow().setStatusBarColor(0xff000000);
-        getWindow().setNavigationBarColor(0xff000000);
+        if (Build.VERSION.SDK_INT < 35) {
+            getWindow().setStatusBarColor(0xff000000);
+            getWindow().setNavigationBarColor(0xff000000);
+        }
+        // NativeActivity draws to the window surface, which can extend under the system bars.
+        View decor = getWindow().getDecorView();
+        decor.setOnApplyWindowInsetsListener((view, insets) -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                Insets safe = insets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                nativeSetInsets(safe.left, safe.top, safe.right, safe.bottom);
+            } else {
+                nativeSetInsets(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                    insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+            }
+            return view.onApplyWindowInsets(insets);
+        });
+        decor.requestApplyInsets();
+        updates = new AppUpdates(this);
         debugInput(getIntent());
+    }
+    @Override protected void onResume() {
+        super.onResume();
+        updates.resume();
+    }
+    @Override protected void onPause() {
+        updates.pause();
+        super.onPause();
+    }
+    public String showUpdates() {
+        runOnUiThread(() -> updates.check(true));
+        return "";
     }
     @Override protected void onNewIntent(Intent intent) { super.onNewIntent(intent); setIntent(intent); debugInput(intent); }
     private void debugInput(Intent intent) {
@@ -95,15 +130,20 @@ public final class MainActivity extends NativeActivity {
                         gateway = route.getGateway().getHostAddress().split("%", 2)[0]; break;
                     }
                 }
+                int mtu = Build.VERSION.SDK_INT >= 29 ? link.getMtu() : 0;
                 result.put(new org.json.JSONObject().put("name", link.getInterfaceName())
-                    .put("mtu", link.getMtu()).put("addresses", addresses).put("gateway", gateway));
+                    .put("mtu", mtu).put("addresses", addresses).put("gateway", gateway));
             }
             return result.toString();
         } catch (org.json.JSONException ex) { throw new IllegalStateException("Cannot read Android networks", ex); }
     }
     public String deviceName() { return (android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL).substring(0, Math.min(70, (android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL).length())); }
     public String openBrowser(String url) {
-        if (!url.startsWith("https://login.tailscale.com/")) throw new IllegalArgumentException("Invalid login URL");
+        if (!url.startsWith("https://login.tailscale.com/")
+            && !url.equals("https://github.com/mohamedbassem612")
+            && !url.equals("https://github.com/mohamedbassem612/RTC-SLEEPER")) {
+            throw new IllegalArgumentException("Invalid browser URL");
+        }
         runOnUiThread(() -> startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))));
         return "";
     }

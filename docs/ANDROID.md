@@ -32,6 +32,10 @@ The desktop is the access authority. **Settings → Remote Control** lists paire
 
 The Rust/egui interface uses an AMOLED black background, purple primary actions, rounded cards and bottom navigation for **Home**, **Schedule**, **History**, and **Settings**. Home distinguishes a reachable laptop, inferred scheduled sleep, and an unreachable laptop. Offline information carries its last-confirmed timestamp. Sleep Now opens the wake-time editor before asking for confirmation; Cancel Editing restores the previous selections without sending a remote command.
 
+The header shows the current screen title. Before pairing, the bottom bar offers **Home** and **Settings**. Tap **Settings** again to return to its main page. **About** shows the installed version, public GitHub links, and **Updates**. The app applies Android's window insets to keep the title, navigation, and dialogs inside the usable area.
+
+Screen transitions slide in the direction of navigation. **Sleep Now** opens a bottom sheet for selecting the wake time. **Continue** opens the confirmation dialog, and dismissing the sheet discards its draft. **Sleep Without Wake Time** requests ordinary suspend in about five seconds with no RTC wake. The laptop rejects this request if there is an existing schedule or if it detects an RTC alarm. Update the Linux companion and scheduler to use this option. **Set Schedule** opens the full schedule editor.
+
 Schedule supports 12-hour sleep/wake fields, weekly repeat, pause/resume and removal. The Next Execution card displays the laptop's currently accepted cycle. The engine calculates a newly edited schedule only when it is submitted; Android does not guess the laptop's timezone. History groups actual sleep records by date and filters All, Success and Failed. An unfinished sleep is not counted as a confirmed success or failure. RTC conflicts remain actionable dashboard warnings and appear in activity logs rather than fabricated sleep records.
 
 Warning actions only refresh status, open the scanner, open Tailscale settings, show local details, or fetch logs. Destructive local actions and remote changes require confirmation. Expected sleep does not generate an Offline warning, and a connection timeout never repeats a mutating command.
@@ -117,6 +121,10 @@ For 0.1.4 this regression passed locally on the Android 11/API 30 AOSP x86_64 em
 
 ## GitHub releases
 
+**Settings → About → Updates → Check for Updates** checks the public GitHub release list. Signed release builds also check on launch, with a 12-hour interval between successful automatic checks. A newer stable `android-vMAJOR.MINOR.PATCH` release with `app-release.apk` offers its release notes and an in-app download. GitHub supplies the APK's SHA-256 digest and size. Interrupted downloads remain in private app storage and can be resumed from Updates. The app verifies the checksum, application ID, version and signing certificate before opening Android's installer. Android may ask you to allow installation from RTC Sleeper, and the installer asks you to confirm. Debug builds can check for releases manually.
+
 `Android Rust build and release` runs Rust and mock-integration tests, builds arm64/x86-64 native code, embeds Tailscale, signs a universal APK and uploads artifacts. An `android-v*` tag publishes an Android-specific GitHub Release plus the Linux companion. Release signing uses repository secrets `RTC_ANDROID_KEYSTORE` and `RTC_ANDROID_KEYSTORE_PASSWORD`. Fork pull requests build a debug APK without release secrets.
+
+Before tagging an Android release, set `versionName` to the version in the tag and increase `versionCode` in `android/app/build.gradle`.
 
 The mobile app is a separate component; the original Python release remains on `python-version`, and the C++ desktop code remains on `main`.

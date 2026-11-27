@@ -35,7 +35,17 @@ impl Backend for Laptop {
                 "schedule" => {
                     self.state = json!({"status":"scheduled","config":p,"actual_alarm":now()+7200,"expected_alarm":now()+7200,"next_sleep":now()+3600,"next_wake":now()+7200,"engine_running":true});
                 }
-                "pause" => self.state["status"] = json!("paused"),
+                "sleep-now" => {
+                    ensure!(self.state["status"] == "idle",
+                        "Remove the existing schedule before sleeping without a wake time.");
+                    self.state = json!({"status":"scheduled","without_wake":true,"config":null,
+                        "actual_alarm":null,"expected_alarm":null,"next_sleep":now()+5,
+                        "next_wake":null,"engine_running":true});
+                }
+                "pause" => {
+                    ensure!(self.state["without_wake"] != true, "Cancel Sleep Now instead of pausing it.");
+                    self.state["status"] = json!("paused");
+                }
                 "resume" => self.state["status"] = json!("scheduled"),
                 "cancel" => self.state = json!({"status":"idle","config":null,"actual_alarm":null}),
                 _ => bail!("Unsupported"),

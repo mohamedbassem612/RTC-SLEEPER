@@ -124,6 +124,58 @@ class Tests : public QObject {
         QCOMPARE(h.arms, 0);
         QVERIFY(h.rtc == Alarm(9999999999LL));
     }
+    void sleepWithoutWake() {
+        QTemporaryDir dir;
+        FakeHost h;
+        Engine e(dir.path(), h);
+        auto pending = e.control(request("sleep-now"), 1000);
+        QCOMPARE(pending["next_sleep"].toInteger(), h.now() + 5);
+        QVERIFY(pending["next_wake"].isNull());
+        e.tick();
+        QCOMPARE(h.sleeps, 0);
+        h.clock += 5;
+        e.tick();
+        QCOMPARE(h.sleeps, 1);
+        QCOMPARE(h.arms, 0);
+        QVERIFY(!h.rtc);
+        auto record = e.state()["history"].toArray().last().toObject();
+        QVERIFY(record["expected_wake"].isNull());
+        QCOMPARE(record["by"].toObject()["name"].toString(), "Test");
+        e.resumed();
+        QCOMPARE(e.state()["status"].toString(), "idle");
+        QVERIFY(!e.state().contains("without_wake"));
+    }
+    void sleepWithoutWakePreservesAlarmsAndSchedules() {
+        QTemporaryDir dir;
+        FakeHost h;
+        Engine e(dir.path(), h);
+        auto existing = e.control(schedule(), 1000);
+        QVERIFY_EXCEPTION_THROWN(e.control(request("sleep-now"), 1000), std::runtime_error);
+        QVERIFY(h.rtc == alarmValue(existing["next_wake"]));
+        e.control(request("cancel"), 1000);
+        h.rtc = h.now() + 100;
+        QVERIFY_EXCEPTION_THROWN(e.control(request("sleep-now"), 1000), std::runtime_error);
+        h.rtc.reset();
+        e.control(request("sleep-now"), 1000);
+        h.clock += 5;
+        h.rtc = h.now() + 100;
+        e.tick();
+        QCOMPARE(e.state()["status"].toString(), "conflict");
+        QCOMPARE(h.sleeps, 0);
+        e.control(request("cancel"), 1000);
+        QVERIFY(h.rtc == Alarm(h.now() + 100));
+    }
+    void restartDiscardsSleepWithoutWake() {
+        QTemporaryDir dir;
+        FakeHost h;
+        Engine e(dir.path(), h);
+        e.control(request("sleep-now"), 1000);
+        e.startup();
+        h.clock += 5;
+        e.tick();
+        QCOMPARE(h.sleeps, 0);
+        QCOMPARE(e.state()["status"].toString(), "idle");
+    }
     void explicitReplace() {
         QTemporaryDir dir;
         FakeHost h;

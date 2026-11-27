@@ -58,6 +58,7 @@ class RemoteIntegration(unittest.TestCase):
                     self.assertTrue(reply['ok'],reply.get('error'))
                     return reply['result']
                 self.assertFalse(exchange(socket.AF_INET,address,request('status',{}))['ok'])
+                self.assertFalse(exchange(socket.AF_INET,address,request('sleep-now',{}))['ok'])
                 first=devices['devices'][0]['id']
                 local('allow',id=first)
                 self.assertEqual(call('status',{})['status'],'idle')
@@ -76,6 +77,12 @@ class RemoteIntegration(unittest.TestCase):
                 self.assertEqual(call('schedule',cfg)['status'],'scheduled')
                 self.assertEqual(call('pause',{})['status'],'paused')
                 self.assertEqual(call('resume',{})['status'],'scheduled')
+                self.assertEqual(call('cancel',{})['status'],'idle')
+                self.assertFalse(exchange(socket.AF_INET,address,request('sleep-now',{'wake_time':'07:00'}))['ok'])
+                no_wake = call('sleep-now',{})
+                self.assertTrue(no_wake['without_wake'])
+                self.assertIsNone(no_wake['next_wake'])
+                self.assertIsNone(no_wake['actual_alarm'])
                 self.assertEqual(call('cancel',{})['status'],'idle')
                 cfg.update(now=True,days=[])
                 self.assertEqual(call('schedule',cfg)['status'],'scheduled')

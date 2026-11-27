@@ -106,7 +106,7 @@ int main(int argc, char **argv) {
                                        "Explicit permission to replace an external wake alarm"));
         p.addOption(QCommandLineOption(QStringLiteral("limit"), "Number of log records (1–2000)",
                                        "count", "50"));
-        p.addPositionalArgument("command", "status | logs | schedule | pause | resume | cancel");
+        p.addPositionalArgument("command", "status | logs | schedule | sleep-now | pause | resume | cancel");
         if (!p.parse(args))
             fail(p.errorText());
         if (p.isSet("help") || p.isSet("help-all")) {
@@ -120,7 +120,7 @@ int main(int argc, char **argv) {
         if (p.positionalArguments().size() != 1)
             fail("Specify one command. Use --help for usage.");
         QString op = p.positionalArguments()[0];
-        if (!QStringList{"status", "logs", "schedule", "pause", "resume", "cancel"}.contains(op))
+        if (!QStringList{"status", "logs", "schedule", "sleep-now", "pause", "resume", "cancel"}.contains(op))
             fail("Unsupported command.");
         for (auto name : {"sleep-at", "wake-at", "now", "repeat"})
             if (p.isSet(name) && op != "schedule")
