@@ -52,17 +52,17 @@ Tests use a fake clock, fake RTC and fake suspend implementation. They do not su
 
 ## Install
 
-Cancel any active Python schedule and uninstall the Python release first. Then, from the desktop user's account:
+Download `rtc-sleeper-linux-x86_64.run`. Cancel any active Python schedule and uninstall the Python release first. With the runtime packages (`sudo`, `util-linux`, `systemd`, and `libqt6widgets6t64` on Ubuntu 24.04) in place, run the installer directly:
 
 ```bash
-sudo apt-get install sudo util-linux systemd libqt6widgets6t64
-sudo bash scripts/install.sh build/sleep-scheduler
-sleep-scheduler
+sudo bash rtc-sleeper-linux-x86_64.run
 ```
 
-The app appears as **RTC Sleeper** in the applications menu. The installer starts an idle engine and does not create a schedule. A downloaded binary archive includes the binary under `build/sleep-scheduler` and the same installer. Binaries built by CI target Ubuntu 24.04 x86-64 and need compatible Qt 6 runtime libraries; the archive is not a static executable or an AppImage.
+The installer always installs the app, scheduler and Linux service for Android control. It checks that the controller files are present before changing the system. The service runs under the desktop user's account and starts at login if that user has no active session. The app appears as **RTC Sleeper** in the applications menu. The installer does not create a schedule. Binaries built by CI target Ubuntu 24.04 x86-64 and need compatible Qt 6 runtime libraries.
 
-For a different target user: `sudo bash scripts/install.sh build/sleep-scheduler USERNAME`.
+For a source checkout, build the desktop binaries and the [Linux companion](docs/ANDROID.md#local-build), then run `sudo bash scripts/install.sh build/sleep-scheduler`.
+
+For a different target user: `sudo bash rtc-sleeper-linux-x86_64.run USERNAME`.
 
 Installed files:
 

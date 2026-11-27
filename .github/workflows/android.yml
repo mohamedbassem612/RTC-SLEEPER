@@ -4,9 +4,8 @@ env:
   ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
 on:
   push:
-    branches: [main]
+    branches: ['**']
     tags: ['android-v*']
-    paths: ['remote/**', 'android/**', 'scripts/build-android.sh', 'scripts/build-tailnet.sh', '.github/workflows/android.yml', 'tests/test_remote.py']
   pull_request:
     paths: ['remote/**', 'android/**', 'scripts/**', 'tests/test_remote.py']
   workflow_dispatch:
@@ -55,7 +54,7 @@ jobs:
           yes | "$sdkmanager_path" --licenses >/dev/null || true
           "$sdkmanager_path" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
       - name: Prepare private release signing key
-        if: github.event_name != 'pull_request'
+        if: startsWith(github.ref, 'refs/tags/android-v')
         env:
           KEYSTORE: ${{ secrets.RTC_ANDROID_KEYSTORE }}
         run: |
@@ -63,21 +62,21 @@ jobs:
           printf '%s' "$KEYSTORE" | base64 --decode > "$RUNNER_TEMP/rtc-sleeper.jks"
           chmod 600 "$RUNNER_TEMP/rtc-sleeper.jks"
       - name: Build Rust UI and embedded Tailscale; package signed APK
-        if: github.event_name != 'pull_request'
+        if: startsWith(github.ref, 'refs/tags/android-v')
         env:
           RTC_KEYSTORE: ${{ runner.temp }}/rtc-sleeper.jks
           RTC_KEYSTORE_PASSWORD: ${{ secrets.RTC_ANDROID_KEYSTORE_PASSWORD }}
         run: bash scripts/build-android.sh release
-      - name: Build debug APK for pull requests
-        if: github.event_name == 'pull_request'
+      - name: Build debug APK for branch builds and pull requests
+        if: "!startsWith(github.ref, 'refs/tags/android-v')"
         run: bash scripts/build-android.sh debug
       - name: Collect installable APK
         run: |
           mkdir -p dist/android
-          if [[ '${{ github.event_name }}' == pull_request ]]; then
-            cp android/app/build/outputs/apk/debug/*.apk dist/android/
-          else
+          if [[ "$GITHUB_REF" == refs/tags/android-v* ]]; then
             cp android/app/build/outputs/apk/release/*.apk dist/android/
+          else
+            cp android/app/build/outputs/apk/debug/*.apk dist/android/
           fi
       - uses: actions/upload-artifact@v4
         with:

@@ -1,7 +1,7 @@
-name: Desktop C++ build and release
+name: Linux installer build and release
 on:
   push:
-    branches: [main]
+    branches: ['**']
     tags: ['v*']
   pull_request:
   workflow_dispatch:
@@ -10,9 +10,16 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.100.0'
       - name: Install Qt and build dependencies
         run: |
           sudo apt-get update
@@ -23,26 +30,39 @@ jobs:
           cmake --build build --parallel 2
       - name: Validate installation files
         run: |
-          bash -n scripts/install.sh scripts/uninstall.sh
+          for script in scripts/install.sh scripts/uninstall.sh packaging/linux-installer.sh; do bash -n "$script"; done
           desktop-file-validate packaging/sleep-scheduler.desktop
           sudo install -D -m 755 build/sleep-scheduler /usr/lib/rtc-sleeper/sleep-scheduler
           sudo install -D -m 755 build/sleep-scheduler-engine /usr/lib/rtc-sleeper/sleep-scheduler-engine
           systemd-analyze verify packaging/sleep-scheduler.service 2>verify.log || { cat verify.log; exit 1; }
+      - name: Build Linux mobile control
+        run: |
+          bash scripts/build-tailnet.sh linux dist/remote
+          cargo build --locked --manifest-path remote/Cargo.toml --release -p rtc-sleeper-remote
       - name: Build binary and source archives
         run: |
           mkdir -p dist/rtc-sleeper/build
+          mkdir -p dist/rtc-sleeper/dist/remote
+          cp dist/remote/libtailscale.so dist/remote/TAILSCALE-LICENSE remote/target/release/rtc-sleeper-remote dist/rtc-sleeper/dist/remote/
           cp build/sleep-scheduler build/sleep-scheduler-engine dist/rtc-sleeper/build/
           cp -a scripts packaging README.md AGENTS.md LICENSE icon.svg dist/rtc-sleeper/
           strip dist/rtc-sleeper/build/sleep-scheduler dist/rtc-sleeper/build/sleep-scheduler-engine
-          tar -C dist -czf dist/rtc-sleeper-linux-x86_64.tar.gz rtc-sleeper
+          cp packaging/linux-installer.sh dist/rtc-sleeper-linux-x86_64.run
+          tar -C dist -czf - rtc-sleeper >> dist/rtc-sleeper-linux-x86_64.run
+          chmod +x dist/rtc-sleeper-linux-x86_64.run
+          payload_line="$(awk '/^__RTC_SLEEPER_PAYLOAD__$/ {print NR+1; exit}' dist/rtc-sleeper-linux-x86_64.run)"
+          tail -n "+$payload_line" dist/rtc-sleeper-linux-x86_64.run | tar -tz > dist/installer-files.txt
+          for entry in build/sleep-scheduler build/sleep-scheduler-engine dist/remote/rtc-sleeper-remote dist/remote/libtailscale.so packaging/rtc-sleeper-remote.service; do
+            awk -v entry="rtc-sleeper/$entry" '$0 == entry {found=1} END {exit !found}' dist/installer-files.txt
+          done
           git archive --format=tar.gz --prefix=rtc-sleeper-source/ -o dist/rtc-sleeper-source.tar.gz HEAD
           cd dist
-          sha256sum rtc-sleeper-linux-x86_64.tar.gz rtc-sleeper-source.tar.gz > SHA256SUMS
+          sha256sum rtc-sleeper-linux-x86_64.run rtc-sleeper-source.tar.gz > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: rtc-sleeper-cpp-linux-${{ github.sha }}
           path: |
-            dist/rtc-sleeper-linux-x86_64.tar.gz
+            dist/rtc-sleeper-linux-x86_64.run
             dist/rtc-sleeper-source.tar.gz
             dist/SHA256SUMS
           if-no-files-found: error

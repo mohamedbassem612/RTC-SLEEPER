@@ -4,15 +4,7 @@ The Android UI, pairing protocol, validation and remote client are Rust. A small
 
 ## Setup
 
-1. Install the C++ desktop application from current `main` (see the main README).
-2. Install the remote companion as the desktop user, without sudo:
-
-   ```bash
-   # From source, after building both prerequisites:
-   bash scripts/install-remote.sh
-   # From the companion release archive:
-   bash scripts/install-remote.sh ./rtc-sleeper-remote ./libtailscale.so
-   ```
+1. Follow the [Linux installation instructions](../README.md#install). The Linux `.run` file includes the companion and desktop app.
 
 3. In the desktop app select **Settings → Private network → Sign in** (the same place offers **Sign out** to switch accounts). Authenticate in your browser with your Tailscale account; pairing codes are then under **Settings → Remote Control**.
 4. Install the signed Android APK. Open RTC Sleeper, tap **Settings → Tailscale → Sign In** and use the **same tailnet**, then return to the app. Sign out is in Tailscale settings, **Forget Laptop** is under **My Laptop**, and **Clear Saved Data** is under **Advanced**. **History** has its own bottom navigation tab. Each sleep records when it started, who caused it (the user, an agent, or the system outside RTC Sleeper), when it was meant to end and how it really ended.

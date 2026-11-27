@@ -6,6 +6,17 @@ binary="${1:-$source_dir/build/sleep-scheduler}"
 target_user="${2:-${SUDO_USER:-}}"
 [[ -f "$binary" && -n "$target_user" && "$target_user" != root ]] || { echo 'Supply a compiled binary and desktop username.' >&2; exit 1; }
 id "$target_user" >/dev/null
+target_uid="$(id -u "$target_user")"
+remote_binary="$source_dir/dist/remote/rtc-sleeper-remote"
+remote_library="$source_dir/dist/remote/libtailscale.so"
+if [[ ! -f "$remote_binary" ]]; then
+    remote_binary="$source_dir/remote/target/release/rtc-sleeper-remote"
+fi
+[[ -s "$remote_binary" && -x "$remote_binary" && -s "$remote_library" &&
+   -r "$source_dir/packaging/rtc-sleeper-remote.service" ]] || {
+    echo 'Missing mobile-control files. Use the Linux installer or build the Linux companion first (docs/ANDROID.md).' >&2
+    exit 1
+}
 [[ ! -e /opt/sleep-scheduler/engine.py ]] || { echo 'Cancel and uninstall the Python engine before installing C++.' >&2; exit 1; }
 for tool in /usr/bin/systemctl /usr/sbin/rtcwake /usr/bin/sudo /usr/sbin/visudo; do [[ -x "$tool" ]] || { echo "Missing: $tool" >&2; exit 1; }; done
 systemctl stop sleep-scheduler.service 2>/dev/null || true
@@ -23,7 +34,6 @@ install -m 755 "$source_dir/packaging/sleep-scheduler-hook" /usr/lib/systemd/sys
 install -m 644 "$source_dir/packaging/sleep-scheduler.desktop" /usr/share/applications/sleep-scheduler.desktop
 install -D -m 644 "$source_dir/icon.svg" /usr/share/icons/hicolor/scalable/apps/sleep-scheduler.svg
 install -D -m 644 "$source_dir/AGENTS.md" /usr/share/doc/rtc-sleeper/AGENTS.md
-target_uid="$(id -u "$target_user")"
 rule_tmp="$(mktemp /etc/sudoers.d/.rtc-sleeper.XXXXXX)"
 trap 'rm -f -- "$rule_tmp"' EXIT
 printf '# RTC Sleeper validated control helper for one OS user.\n#%s ALL=(root) NOPASSWD: /usr/local/libexec/sleep-scheduler-control\n' "$target_uid" > "$rule_tmp"
@@ -33,5 +43,24 @@ mv "$rule_tmp" /etc/sudoers.d/sleep-scheduler
 visudo -c
 systemctl daemon-reload
 systemctl enable --now sleep-scheduler.service
+# Write to the user's home as that user, including when upgrading a prior install.
+runuser -u "$target_user" -- env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="/run/user/$target_uid" \
+    /bin/bash -s -- "$remote_binary" "$remote_library" "$source_dir/packaging/rtc-sleeper-remote.service" <<'INSTALL_CONTROLLER'
+set -euo pipefail
+target_dir="$HOME/.local/lib/rtc-sleeper-remote"
+unit_dir="$HOME/.config/systemd/user"
+install -d -m 755 "$target_dir" "$HOME/.local/bin" "$unit_dir/default.target.wants"
+install -m 755 "$1" "$target_dir/rtc-sleeper-remote"
+install -m 755 "$2" "$target_dir/libtailscale.so"
+install -m 644 "$3" "$unit_dir/rtc-sleeper-remote.service"
+ln -sfn "$target_dir/rtc-sleeper-remote" "$HOME/.local/bin/rtc-sleeper-remote"
+ln -sfn ../rtc-sleeper-remote.service "$unit_dir/default.target.wants/rtc-sleeper-remote.service"
+if [[ -S "$XDG_RUNTIME_DIR/bus" ]]; then
+    systemctl --user daemon-reload
+    systemctl --user restart rtc-sleeper-remote.service
+else
+    echo 'Mobile control will start when the desktop user logs in.'
+fi
+INSTALL_CONTROLLER
 command -v update-desktop-database >/dev/null && update-desktop-database /usr/share/applications || true
-echo 'RTC Sleeper C++ installed. No schedule has been created.'
+echo 'RTC Sleeper and mobile control installed. No schedule has been created.'

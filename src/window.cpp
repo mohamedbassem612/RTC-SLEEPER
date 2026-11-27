@@ -870,7 +870,7 @@ QJsonObject Window::remoteRequest(QWidget *blocker, const QString &op, const QSt
         throw std::runtime_error("The remote service did not answer in time. It may be busy; try again.");
     }
     if (p.error() == QProcess::FailedToStart)
-        throw std::runtime_error("Install/start the remote service: bash scripts/install-remote.sh");
+        throw std::runtime_error("The mobile controller is missing. Reinstall RTC Sleeper using the Linux installer.");
     auto bytes = p.readAllStandardOutput();
     if (p.exitCode() != 0)
         throw std::runtime_error(p.readAllStandardError().toStdString());
