@@ -6,7 +6,7 @@ A Linux desktop application that schedules **suspend and RTC wake**, with an AMO
 
 The original working Python/GTK release is preserved on the [`python-version`](https://github.com/mohamedbassem612/RTC-SLEEPER/tree/python-version) branch, including its README and successful build history.
 
-An Android remote-control app written in Rust is under `remote/android` and `android/`. It embeds Tailscale, pairs with the laptop using a QR code or a 24-word phrase, and uses the existing C++ scheduler through an unprivileged companion. Setup, builds, signing and safe mock testing: [Android guide](docs/ANDROID.md).
+An Android remote-control app written in Rust is under `remote/android` and `android/`. It pairs with the laptop using a QR code or a 24-word phrase over Tailscale, then prefers a secure local connection on Wi-Fi. It falls back to Tailscale and uses the existing C++ scheduler through an unprivileged companion. See the [Android guide](docs/ANDROID.md) for setup, builds, signing and mock testing.
 
 In **Settings → Remote Control**, the laptop displays a one-time QR/phrase, lists paired phones and controls access separately for each one. New phones require approval there. A global animated switch can disable all remote access. A pairing code is valid for 15 minutes and pairs one phone, then it is burned; access decisions survive service restarts.
 

@@ -49,16 +49,19 @@ impl PageTransition {
     }
 }
 
-fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+fn card_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(Color32::from_rgb(19, 19, 23))
         .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(42, 40, 49)))
         .corner_radius(18)
         .inner_margin(16)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            content(ui);
-        });
+}
+
+fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+    card_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        content(ui);
+    });
 }
 
 fn button(ui: &mut egui::Ui, text: &str, primary: bool) -> bool {
@@ -135,6 +138,117 @@ fn navigation_icon(ui: &egui::Ui, rect: egui::Rect, index: usize, color: Color32
                 let v = Vec2::new(a.cos(), a.sin());
                 p.line_segment([c + v * 6., c + v * 10.], stroke);
             }
+        }
+    }
+}
+
+fn battery_card(ui: &mut egui::Ui, reading: &Value, last_report: Option<u64>) {
+    let percent = reading["percent"]
+        .as_u64()
+        .filter(|percent| *percent <= 100);
+    let charging = reading["charging"].as_bool();
+    let plugged_in = reading["plugged_in"].as_bool();
+    card_frame()
+        .inner_margin(egui::Margin::symmetric(13, 9))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                battery_icon(ui, percent);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5., 4.);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Laptop battery").strong());
+                        ui.label(percent.map_or_else(
+                            || "Level unavailable".into(),
+                            |percent| format!("{percent}%"),
+                        ));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        plug_icon(
+                            ui,
+                            if plugged_in == Some(true) {
+                                GREEN
+                            } else {
+                                MUTED
+                            },
+                        );
+                        ui.small(match plugged_in {
+                            Some(true) => "Plugged in",
+                            Some(false) => "Unplugged",
+                            None => "Charger status unknown",
+                        });
+                        ui.label(
+                            RichText::new(match charging {
+                                Some(true) => "Charging",
+                                Some(false) => "Not charging",
+                                None => "Charging status unknown",
+                            })
+                            .small()
+                            .color(if charging == Some(true) { GREEN } else { MUTED }),
+                        );
+                    });
+                    if let Some(reported) = last_report {
+                        ui.small(format!(
+                            "Last reported {} ago",
+                            dur(now().saturating_sub(reported))
+                        ));
+                    }
+                });
+            });
+        });
+}
+
+fn plug_icon(ui: &mut egui::Ui, color: Color32) {
+    let (icon, _) = ui.allocate_exact_size(Vec2::new(16., 16.), egui::Sense::hover());
+    let c = icon.center();
+    let painter = ui.painter();
+    let stroke = egui::Stroke::new(1.5, color);
+    painter.rect_stroke(
+        egui::Rect::from_center_size(c, Vec2::new(10., 7.)),
+        2,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    for x in [-3., 3.] {
+        painter.line_segment([c + Vec2::new(x, -7.), c + Vec2::new(x, -3.)], stroke);
+    }
+    painter.line_segment([c + Vec2::new(0., 3.), c + Vec2::new(0., 7.)], stroke);
+}
+
+fn battery_icon(ui: &mut egui::Ui, percent: Option<u64>) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(58., 26.), egui::Sense::hover());
+    let painter = ui.painter();
+    let origin = rect.left_top();
+    painter.rect_stroke(
+        egui::Rect::from_min_size(origin + Vec2::new(0., 2.), Vec2::new(54., 22.)),
+        4,
+        egui::Stroke::new(1.5, MUTED),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_filled(
+        egui::Rect::from_min_size(origin + Vec2::new(54., 9.), Vec2::new(4., 8.)),
+        1,
+        MUTED,
+    );
+    let level = percent.unwrap_or(0) as f32 / 25.;
+    let fill = if percent.is_some_and(|value| value <= 20) {
+        RED
+    } else {
+        ACCENT
+    };
+    for bar in 0..4 {
+        let segment = egui::Rect::from_min_size(
+            origin + Vec2::new(4. + bar as f32 * 12., 6.),
+            Vec2::new(10., 14.),
+        );
+        painter.rect_filled(segment, 2, Color32::from_rgb(56, 51, 65));
+        let charge = (level - bar as f32).clamp(0., 1.);
+        if charge > 0. {
+            let clip = egui::Rect::from_min_size(
+                segment.min,
+                Vec2::new(segment.width() * charge, segment.height()),
+            );
+            painter.with_clip_rect(clip).rect_filled(segment, 2, fill);
         }
     }
 }
@@ -591,7 +705,7 @@ impl Mobile {
                 ui.add_space(50.);
                 ui.add(egui::Spinner::new().size(56.).color(ACCENT));
                 ui.heading("Connecting…");
-                ui.label("Connecting to your laptop via Tailscale…");
+                ui.label("Checking your laptop connection…");
             });
             return;
         }
@@ -627,7 +741,13 @@ impl Mobile {
             ui.colored_label(
                 color,
                 if online {
-                    "Online · Connected"
+                    match self.last_route {
+                        Some(Route::Lan) => "Online · Local Wi-Fi",
+                        Some(Route::Tailscale) => "Online · Tailscale",
+                        _ => "Online · Connected",
+                    }
+                } else if !self.probed && self.background.running() {
+                    "Checking connection…"
                 } else if asleep {
                     "Suspended · Offline (last confirmed schedule)"
                 } else {
@@ -635,7 +755,12 @@ impl Mobile {
                 },
             );
         });
-        ui.add_space(10.);
+        if let Some(reading) = self.state.get("battery").filter(|reading| reading.is_object()) {
+            let last_report = if online && !self.from_saved { None } else { self.data_epoch };
+            battery_card(ui, reading, last_report);
+        } else {
+            ui.add_space(10.);
+        }
         if asleep {
             card(ui, |ui| {
                 ui.label("Scheduled Wake");
@@ -1019,7 +1144,7 @@ impl Mobile {
                             let _ = java_string("openBrowser", Some(&url));
                         }
                     }
-                    ui.add_enabled_ui(!self.busy && !self.polling, |ui| {
+                    ui.add_enabled_ui(!self.busy && !self.background.running(), |ui| {
                         if self.node.is_none() {
                             if button(ui, "Reconnect", true) {
                                 self.start_network();
@@ -1047,7 +1172,7 @@ impl Mobile {
                         if button(ui, "Connection Details", false) {
                             self.details_open = true;
                         }
-                        if !self.busy && !self.polling && button(ui, "Forget Laptop", false) {
+                        if !self.busy && !self.background.running() && button(ui, "Forget Laptop", false) {
                             self.confirm = Some(("forget".into(), json!({})));
                         }
                     } else {
@@ -1071,7 +1196,7 @@ impl Mobile {
                     if button(ui, "View Logs & History", false) {
                         self.screen = Screen::History;
                     }
-                    if !self.busy && !self.polling && button(ui, "Clear Saved Data", false) {
+                    if !self.busy && !self.background.running() && button(ui, "Clear Saved Data", false) {
                         self.confirm = Some(("clear".into(), json!({})));
                     }
                     ui.small("Clears local schedules, cached status, history and logs. Pairing and the laptop's actual schedule are retained.");
@@ -1162,7 +1287,12 @@ impl Mobile {
                 true,
                 3,
             ))
-        } else if self.session.is_some() && !self.demo && network == NetworkPhase::SignedOut {
+        } else if !online
+            && !self.background.running()
+            && self.session.is_some()
+            && !self.demo
+            && network == NetworkPhase::SignedOut
+        {
             Some((
                 "Tailscale Disconnected",
                 "Private network unavailable. Reconnect to control your laptop.",

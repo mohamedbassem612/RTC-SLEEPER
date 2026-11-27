@@ -61,7 +61,9 @@ class RemoteIntegration(unittest.TestCase):
                 self.assertFalse(exchange(socket.AF_INET,address,request('sleep-now',{}))['ok'])
                 first=devices['devices'][0]['id']
                 local('allow',id=first)
-                self.assertEqual(call('status',{})['status'],'idle')
+                state = call('status',{})
+                self.assertEqual(state['status'],'idle')
+                self.assertEqual(state['battery'], {'percent':68,'charging':True,'plugged_in':True})
                 local('block',id=first)
                 self.assertFalse(exchange(socket.AF_INET,address,request('status',{}))['ok'])
                 local('allow',id=first)

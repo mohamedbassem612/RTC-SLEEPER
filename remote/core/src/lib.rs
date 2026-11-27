@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod lan;
 pub mod presence;
 pub mod tailnet;
 use anyhow::{bail, ensure, Context, Result};

@@ -19,6 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod battery;
+mod lan;
+
 struct Laptop {
     mock: bool,
     state: Value,
@@ -50,7 +53,9 @@ impl Backend for Laptop {
                 "cancel" => self.state = json!({"status":"idle","config":null,"actual_alarm":null}),
                 _ => bail!("Unsupported"),
             };
-            return Ok(self.state.clone());
+            let mut state = self.state.clone();
+            state["battery"] = json!({"percent":68,"charging":true,"plugged_in":true});
+            return Ok(state);
         }
         let mut args = vec![
             "--actor".to_string(),
@@ -137,7 +142,13 @@ impl Backend for Laptop {
                 .as_str()
                 .unwrap_or("Scheduler rejected the command")
         );
-        Ok(reply["result"].clone())
+        let mut result = reply["result"].clone();
+        if let Some(state) = result.as_object_mut() {
+            if let Some(reading) = battery::read(Path::new("/sys/class/power_supply")) {
+                state.insert("battery".into(), reading);
+            }
+        }
+        Ok(result)
     }
 }
 fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -198,23 +209,33 @@ fn read_request(stream: &mut impl Read) -> Result<Vec<u8>> {
 // Separate budgets: a flood from the network can never lock out the local CLI/GUI.
 static REMOTE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 static LOCAL_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+struct Permit(&'static AtomicUsize);
+impl Permit {
+    fn acquire(counter: &'static AtomicUsize, cap: usize) -> Option<Self> {
+        if counter.fetch_add(1, Ordering::SeqCst) >= cap {
+            counter.fetch_sub(1, Ordering::SeqCst);
+            None
+        } else {
+            Some(Self(counter))
+        }
+    }
+}
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 fn reply(
-    mut stream: impl Read + Write,
+    stream: impl Read + Write,
     counter: &'static AtomicUsize,
     cap: usize,
     body: impl FnOnce(Value) -> Result<Value>,
 ) {
-    if counter.fetch_add(1, Ordering::SeqCst) >= cap {
-        counter.fetch_sub(1, Ordering::SeqCst);
-        return;
+    if let Some(_permit) = Permit::acquire(counter, cap) {
+        reply_request(stream, body);
     }
-    struct Permit(&'static AtomicUsize);
-    impl Drop for Permit {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-    let _permit = Permit(counter);
+}
+fn reply_request(mut stream: impl Read + Write, body: impl FnOnce(Value) -> Result<Value>) {
     let result = (|| {
         let bytes = read_request(&mut stream)?;
         body(serde_json::from_slice(&bytes)?)
@@ -472,6 +493,7 @@ fn main() -> Result<()> {
         });
     }
     if let Some(node) = node {
+        lan::start(server.clone(), laptop.clone(), store_path.clone());
         let listener = node.listen(port)?;
         loop {
             match node.accept(listener) {

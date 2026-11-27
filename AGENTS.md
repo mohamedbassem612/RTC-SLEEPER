@@ -1,5 +1,13 @@
 # Sleep Scheduler — instructions for AI agents
 
+## Codex Local handoff
+
+Reply to the user in clear Arabic unless they ask otherwise. Keep code names, paths and commands exact. Codex Local uses the local Qwen3 8B model; do not claim to be an OpenAI-hosted model or guess your model identity.
+
+Start each task by checking `git status --short --branch`. Preserve existing work and inspect relevant diffs before editing. Read the sections of this file, `README.md`, `docs/ANDROID.md` and source code that apply to the specific request; do not load the whole repository or a long chat into context. Work in a new chat for each coherent task. Do not change desktop, remote, Android and system installation together unless the task requires it.
+
+Use focused fake-hardware or loopback tests for the changed area. Never test by suspending the user's machine or changing its live RTC alarm unless they explicitly ask for that operation. After substantial work, report the exact files changed, tests and results, remaining real-device checks, and one next concrete step. Put verified durable facts in documentation; do not paste full chat histories here.
+
 ## Remote/mobile development
 
 Android UI and client: `remote/android` (Rust); Android camera/Keystore adapter: `android/app` (Java NativeActivity); shared pairing/validation/Tailscale FFI: `remote/core`; unprivileged Linux bridge: `remote/desktop`. See `docs/ANDROID.md`. The official Go libtailscale is pinned and embedded, not the experimental Rust tailscale crate. Never use production sleep commands to test this work. Use `cargo test --manifest-path remote/Cargo.toml --workspace` and `tests/test_remote.py`, whose loopback-only `--mock` backend cannot invoke the real CLI. Emulator debug intent injection is guarded by both Java BuildConfig.DEBUG and Rust debug_assertions; release builds must reject loopback pairing. Do not print pairing secrets, saved session tokens, private signing keys or GitHub credentials. Do not monitor GitHub builds when the user has asked to follow them personally.

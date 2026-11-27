@@ -1,6 +1,7 @@
 package com.mohamedbassem.rtcsleeper;
 
 import android.content.Intent;
+import android.os.SystemClock;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import org.junit.Test;
@@ -24,6 +25,7 @@ public final class NetworkStartupTest {
             assertFalse("NETLINK_ROUTE regression: " + state, state.contains("netlinkrib"));
             assertFalse("Embedded node failed: " + state, state.startsWith("error:"));
             if (state.equals("NeedsLogin") || state.equals("Running")) {
+                LanDiscoveryFixture.verify(activity);
                 checkTimeoutAndRecovery(activity, instrumentation);
                 return;
             }
@@ -46,6 +48,10 @@ public final class NetworkStartupTest {
         java.net.ServerSocket listener=new java.net.ServerSocket(0,20,java.net.InetAddress.getByName("127.0.0.1"));
         java.util.concurrent.atomic.AtomicBoolean running=new java.util.concurrent.atomic.AtomicBoolean(true);
         java.util.concurrent.atomic.AtomicBoolean stalled=new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicInteger requests=new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicBoolean holdNext=new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.CountDownLatch held=new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release=new java.util.concurrent.CountDownLatch(1);
         Thread server=new Thread(() -> {
             while(running.get()) {
                 try {
@@ -53,6 +59,11 @@ public final class NetworkStartupTest {
                     Thread client=new Thread(() -> {
                         try(java.net.Socket connection=socket) {
                             new java.io.BufferedReader(new java.io.InputStreamReader(connection.getInputStream())).readLine();
+                            requests.incrementAndGet();
+                            if (holdNext.getAndSet(false)) {
+                                held.countDown();
+                                release.await(8, java.util.concurrent.TimeUnit.SECONDS);
+                            }
                             while(stalled.get() && running.get()) Thread.sleep(30);
                             connection.getOutputStream().write("{\"ok\":true,\"result\":{\"status\":\"idle\"}}\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
                         } catch(Exception ignored) {}
@@ -67,11 +78,35 @@ public final class NetworkStartupTest {
                 .put("token","test-only").put("device","Instrumented fake laptop").toString();
             instrumentation.runOnMainSync(() -> activity.onNewIntent(new Intent().putExtra("demo_session",session)));
             awaitConnection(activity,false);
+            holdNext.set(true);
+            assertTrue("The previous read must be in flight", held.await(8, java.util.concurrent.TimeUnit.SECONDS));
+            checkForegroundRefresh(activity, instrumentation, requests);
+            release.countDown();
             stalled.set(true);
             awaitConnection(activity,true);
             stalled.set(false);
             awaitConnection(activity,false);
-        } finally {running.set(false);stalled.set(false);listener.close();}
+        } finally {running.set(false);stalled.set(false);release.countDown();listener.close();}
+    }
+
+    private void checkForegroundRefresh(MainActivity activity, android.app.Instrumentation instrumentation,
+                                        java.util.concurrent.atomic.AtomicInteger requests) throws Exception {
+        long generation = new org.json.JSONObject(activity.nativeConnectionTestState()).getLong("generation");
+        instrumentation.runOnMainSync(() -> assertTrue(activity.moveTaskToBack(true)));
+        for (int i = 0; i < 50 && activity.hasWindowFocus(); i++) Thread.sleep(50);
+        assertFalse("The app must have left the foreground", activity.hasWindowFocus());
+        int before = requests.get();
+        long started = SystemClock.elapsedRealtime();
+        Intent reopen = new Intent(instrumentation.getTargetContext(), MainActivity.class)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        instrumentation.getTargetContext().startActivity(reopen);
+        while (SystemClock.elapsedRealtime() - started < 2000) {
+            org.json.JSONObject state = new org.json.JSONObject(activity.nativeConnectionTestState());
+            if (state.getLong("generation") > generation && requests.get() > before
+                && !state.getBoolean("polling")) return;
+            Thread.sleep(50);
+        }
+        fail("Foregrounding the app must refresh status while the older read is held");
     }
 
     private void awaitConnection(MainActivity activity, boolean expectFailure) throws Exception {
@@ -80,9 +115,10 @@ public final class NetworkStartupTest {
             last=activity.nativeConnectionTestState();
             if(!last.isEmpty()) {
                 org.json.JSONObject state=new org.json.JSONObject(last);
-                if(!state.getBoolean("busy") && "idle".equals(state.optString("status"))) {
-                    if(expectFailure && state.getString("error").contains("timed out")) return;
-                    if(!expectFailure && state.getString("error").isEmpty()) return;
+                if(!state.getBoolean("busy") && !state.getBoolean("polling")
+                    && "idle".equals(state.optString("status")) && "Demo".equals(state.optString("route"))) {
+                    if(expectFailure && state.getBoolean("lost")) return;
+                    if(!expectFailure && !state.getBoolean("lost") && state.getString("error").isEmpty()) return;
                 }
             }
             Thread.sleep(100);

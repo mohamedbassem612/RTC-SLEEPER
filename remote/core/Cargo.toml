@@ -15,6 +15,7 @@ bip39 = { version = "2", default-features = false, features = ["std"] }
 libloading = "0.8"
 libc = "0.2"
 subtle = "2"
+snow = { version = "0.10", default-features = false, features = ["use-chacha20poly1305", "use-curve25519", "use-getrandom", "use-sha2"] }
 qrcode = { version = "0.14", default-features = false, features = ["image"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 [dev-dependencies]

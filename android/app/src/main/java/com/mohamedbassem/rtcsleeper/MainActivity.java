@@ -24,12 +24,15 @@ import javax.crypto.spec.GCMParameterSpec;
 public final class MainActivity extends NativeActivity {
     static { System.loadLibrary("rtc_sleeper_android"); }
     private AppUpdates updates;
+    private LanDiscovery lan;
     private native void nativeScan(String code);
     private native void nativeSetInsets(int left, int top, int right, int bottom);
+    private native void nativeConnectionChanged();
     // Implemented only in debug Rust binaries; no credentials are returned.
     public native String nativeNetworkTestState();
     public native String nativeConnectionTestState();
     public native String nativeDialDeadlineTest();
+    public native String nativeLocalWifiTest(String address);
     @Override protected void onCreate(Bundle state) {
         try {
             android.system.Os.setenv("HOME", getFilesDir().getAbsolutePath(), true);
@@ -57,13 +60,16 @@ public final class MainActivity extends NativeActivity {
         });
         decor.requestApplyInsets();
         updates = new AppUpdates(this);
+        lan = new LanDiscovery(this, this::nativeConnectionChanged);
         debugInput(getIntent());
     }
     @Override protected void onResume() {
         super.onResume();
+        lan.resume();
         updates.resume();
     }
     @Override protected void onPause() {
+        lan.pause();
         updates.pause();
         super.onPause();
     }
@@ -105,6 +111,12 @@ public final class MainActivity extends NativeActivity {
         else super.onActivityResult(request, result, data);
     }
     public String libraryDirectory() { return getApplicationInfo().nativeLibraryDir; }
+    public String wifiNetworkHandle() { return lan.wifiHandle(); }
+    public String startLanDiscovery(String handle) {
+        lan.start(handle);
+        return "";
+    }
+    public String lanEndpoints(String handle) { return lan.endpoints(handle); }
     public String appVersion() { return BuildConfig.VERSION_NAME; }
     /** Public Android APIs work for app UIDs where Go's NETLINK_ROUTE is denied. */
     public String networkSnapshot() {

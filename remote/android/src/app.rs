@@ -1,5 +1,5 @@
 use android_activity::AndroidApp;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use eframe::egui::{self, Color32, RichText, Vec2};
 use jni::{
     objects::{JObject, JString, JValue},
@@ -15,15 +15,21 @@ use serde_json::{json, Value};
 use std::{
     path::PathBuf,
     sync::{
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
         Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
 
+#[path = "connection.rs"]
+mod connection;
+use connection::{is_demo_address, Connector, Route, RPC_TIMEOUT};
+
 static INPUT: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 static ACTIVITY: OnceLock<Mutex<Option<AndroidApp>>> = OnceLock::new();
 static WINDOW_INSETS: Mutex<[i32; 4]> = Mutex::new([0; 4]);
+static CONNECTION_CHANGES: AtomicU64 = AtomicU64::new(0);
 #[cfg(debug_assertions)]
 static NETWORK_TEST_STATE: OnceLock<Mutex<String>> = OnceLock::new();
 #[cfg(debug_assertions)]
@@ -69,6 +75,21 @@ pub extern "system" fn Java_com_mohamedbassem_rtcsleeper_MainActivity_nativeDial
 
 #[cfg(debug_assertions)]
 #[no_mangle]
+pub extern "system" fn Java_com_mohamedbassem_rtcsleeper_MainActivity_nativeLocalWifiTest(
+    mut env: JNIEnv,
+    _: JObject,
+    value: JString,
+) -> jni::sys::jstring {
+    let result = (|| -> Result<Value> {
+        let address: String = env.get_string(&value)?.into();
+        connection::test_local_wifi(&address)
+    })()
+    .unwrap_or_else(|error| json!({"error": error.to_string()}));
+    env.new_string(result.to_string()).unwrap().into_raw()
+}
+
+#[cfg(debug_assertions)]
+#[no_mangle]
 pub extern "system" fn Java_com_mohamedbassem_rtcsleeper_MainActivity_nativeNetworkTestState(
     env: JNIEnv,
     _: JObject,
@@ -89,6 +110,14 @@ fn activity() -> Result<AndroidApp> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
         .context("Activity unavailable")
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_mohamedbassem_rtcsleeper_MainActivity_nativeConnectionChanged(
+    _: JNIEnv,
+    _: JObject,
+) {
+    CONNECTION_CHANGES.fetch_add(1, Ordering::Relaxed);
 }
 
 #[no_mangle]
@@ -158,9 +187,8 @@ enum Message {
     NetworkOp(Value),
     NetworkInfo(Value),
     Paired(Session),
-    /// value, request sequence number, started by the background poller
-    Status(Value, u64, bool),
-    Logs(Value),
+    /// Result, request sequence number, background poll, logs operation.
+    Reply(Result<(Value, Route)>, u64, bool, bool),
     /// text, transient network hiccup, started by the background poller
     Error(String, bool, bool),
 }
@@ -193,8 +221,43 @@ fn transient(e: &anyhow::Error) -> bool {
 /// Longest gap between two answers before the laptop counts as unreachable. A poll can take up to
 /// 12 s plus the 5 s pause, so anything shorter flips between awake and lost on slow links.
 const ONLINE_WINDOW: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct BackgroundReads {
+    network: bool,
+    status: Option<u64>,
+    superseded: Option<u64>,
+}
+
+impl BackgroundReads {
+    fn running(&self) -> bool {
+        self.network || self.status.is_some()
+    }
+
+    // Let a new route be tried while one obsolete read drains. This bounds
+    // concurrency even if the network flaps repeatedly.
+    fn supersede_status(&mut self) {
+        if self.superseded.is_none() {
+            self.superseded = self.status.take();
+        }
+    }
+
+    fn finish_status(&mut self, seq: u64) -> bool {
+        if self.status == Some(seq) {
+            self.status = None;
+            true
+        } else {
+            if self.superseded == Some(seq) {
+                self.superseded = None;
+            }
+            false
+        }
+    }
+}
+
 struct Mobile {
     node: Option<Arc<TailNode>>,
+    connector: Arc<Connector>,
     session: Option<Session>,
     state: Value,
     network: Value,
@@ -202,8 +265,7 @@ struct Mobile {
     rx: Receiver<Message>,
     /// A user-started action (pairing, apply, pause...) is running. Shows the spinner.
     busy: bool,
-    /// A silent background refresh is running. Never changes the layout or disables controls.
-    polling: bool,
+    background: BackgroundReads,
     seq: u64,
     applied: u64,
     error_from_poll: bool,
@@ -250,47 +312,10 @@ struct Mobile {
     confirm: Option<(String, Value)>,
     last_poll: Instant,
     last_ok: Option<Instant>,
+    last_route: Option<Route>,
+    network_generation: u64,
+    refresh_requested: bool,
     demo: bool,
-}
-fn call(node: Option<Arc<TailNode>>, session: &Session, r: &Value, demo: bool) -> Result<Value> {
-    if demo
-        && cfg!(debug_assertions)
-        && (session.ip.is_loopback() || session.ip == std::net::Ipv4Addr::new(10, 0, 2, 2))
-    {
-        let mut stream = std::net::TcpStream::connect_timeout(
-            &std::net::SocketAddr::new(session.ip.into(), session.port),
-            Duration::from_secs(5),
-        )?;
-        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-        exchange(&mut stream, r)
-    } else {
-        let node = node.context("Connect to the private network first")?;
-        let mut stream = node.dial(&format!("{}:{}", session.ip, session.port))?;
-        exchange(&mut stream, r)
-    }
-}
-fn prepare_network(node: &Option<Arc<TailNode>>, demo: bool, tx: &Sender<Message>) -> Result<()> {
-    if demo && cfg!(debug_assertions) {
-        return Ok(());
-    }
-    let node = node
-        .as_ref()
-        .context("Private network is still starting. Try again shortly.")?;
-    node.update_android_network(&java_string("networkSnapshot", None)?)?;
-    let status = node.status()?;
-    let state = status["BackendState"]
-        .as_str()
-        .unwrap_or("Starting")
-        .to_string();
-    let _ = tx.send(Message::NetworkInfo(status));
-    match network_phase(&state) {
-        NetworkPhase::Running => Ok(()),
-        NetworkPhase::Connecting => bail!(NETWORK_STARTING),
-        NetworkPhase::SignedOut => {
-            bail!("Private network is signed out. Open Settings to sign in.")
-        }
-    }
 }
 impl Mobile {
     fn new(ctx: &egui::Context) -> Self {
@@ -317,20 +342,19 @@ impl Mobile {
         let (tx, rx) = mpsc::channel();
         let session = java_string("loadSession", None)
             .ok()
-            .and_then(|s| serde_json::from_str::<Session>(&s).ok());
-        let demo = cfg!(debug_assertions)
-            && session.as_ref().is_some_and(|s| {
-                s.ip.is_loopback() || s.ip == std::net::Ipv4Addr::new(10, 0, 2, 2)
-            });
+            .and_then(|s| serde_json::from_str::<Session>(&s).ok())
+            .filter(|s| tail_ip(s.ip) || cfg!(debug_assertions) && is_demo_address(s.ip));
+        let demo = cfg!(debug_assertions) && session.as_ref().is_some_and(|s| is_demo_address(s.ip));
         let mut app = Self {
             node: None,
+            connector: Arc::new(Connector::default()),
             session,
             state: json!({}),
             network: json!({}),
             tx,
             rx,
             busy: false,
-            polling: false,
+            background: BackgroundReads::default(),
             seq: 0,
             applied: 0,
             error_from_poll: false,
@@ -371,6 +395,9 @@ impl Mobile {
             confirm: None,
             last_poll: Instant::now(),
             last_ok: None,
+            last_route: None,
+            network_generation: CONNECTION_CHANGES.load(Ordering::Relaxed),
+            refresh_requested: true,
             demo,
         };
         if app.session.is_some() {
@@ -378,7 +405,6 @@ impl Mobile {
         }
         app.repeat_enabled = app.days.iter().any(|d| *d);
         app.last_form = app.form_value();
-        app.start_network();
         app
     }
     fn cache_path() -> Option<PathBuf> {
@@ -461,6 +487,11 @@ impl Mobile {
         self.clear_saved();
         self.session = None;
         self.last_ok = None;
+        self.last_route = None;
+        self.probed = false;
+        self.applied = self.seq + 1;
+        self.refresh_requested = true;
+        self.connector.retry_lan();
     }
     fn apply_network(&mut self, v: Value) {
         if self.open_when_ready {
@@ -471,6 +502,14 @@ impl Mobile {
                 self.open_when_ready = false;
                 let _ = java_string("openBrowser", Some(url));
             }
+        }
+        #[cfg(debug_assertions)]
+        {
+            *NETWORK_TEST_STATE
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                v["BackendState"].as_str().unwrap_or("").into();
         }
         self.network = v;
     }
@@ -503,52 +542,26 @@ impl Mobile {
         });
     }
     fn start_network(&mut self) {
-        if self.busy {
+        self.read_network(false);
+    }
+    fn read_network(&mut self, background: bool) {
+        if self.busy || self.background.running() {
             return;
         }
-        self.busy = true;
+        if background {
+            self.background.network = true;
+        } else {
+            self.busy = true;
+        }
         let tx = self.tx.clone();
+        let connector = self.connector.clone();
         std::thread::spawn(move || {
-            let result: Result<Arc<TailNode>> = (|| {
-                let app = activity()?;
-                let dir = app
-                    .internal_data_path()
-                    .context("Private app storage unavailable")?;
-                let library =
-                    PathBuf::from(java_string("libraryDirectory", None)?).join("libtailscale.so");
-                let snapshot = java_string("networkSnapshot", None)?;
-                let node = TailNode::new_android(
-                    &library,
-                    &dir.join("tailnet"),
-                    "rtc-sleeper-android",
-                    &snapshot,
-                )?;
-                // tsnet restores saved credentials and starts login only if needed.
-                Ok(node)
-            })();
-            let _ = tx.send(match result {
-                Ok(node) => Message::Node(node),
-                Err(e) => Message::Error(format!("{e:#}"), transient(&e), false),
+            let _ = tx.send(match connector.network_status(&tx) {
+                Ok(v) if background => Message::Network(v),
+                Ok(v) => Message::NetworkOp(v),
+                Err(e) => Message::Error(format!("{e:#}"), transient(&e), background),
             });
         });
-    }
-    fn network_status(&mut self) {
-        if self.busy || self.polling {
-            return;
-        }
-        if let Some(node) = self.node.clone() {
-            self.polling = true;
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                let result = java_string("networkSnapshot", None)
-                    .and_then(|snapshot| node.update_android_network(&snapshot))
-                    .and_then(|_| node.status());
-                let _ = tx.send(match result {
-                    Ok(s) => Message::Network(s),
-                    Err(e) => Message::Error(e.to_string(), transient(&e), true),
-                });
-            });
-        }
     }
     fn pair(&mut self) {
         if self.busy {
@@ -561,8 +574,7 @@ impl Mobile {
                 return;
             }
         };
-        self.demo = cfg!(debug_assertions)
-            && (ticket.ip.is_loopback() || ticket.ip == std::net::Ipv4Addr::new(10, 0, 2, 2));
+        let demo = cfg!(debug_assertions) && is_demo_address(ticket.ip);
         let temp = Session {
             token: String::new(),
             device: "Android".into(),
@@ -571,14 +583,12 @@ impl Mobile {
         };
         let name = java_string("deviceName", None).unwrap_or_else(|_| "Android phone".into());
         let r = json!({"op":"pair","code":self.phrase,"device":name});
-        let node = self.node.clone();
-        let demo = self.demo;
+        let connector = self.connector.clone();
         let tx = self.tx.clone();
         self.busy = true;
         std::thread::spawn(move || {
-            let result = prepare_network(&node, demo, &tx)
-                .and_then(|_| call(node, &temp, &r, demo))
-                .and_then(|v| Ok(serde_json::from_value(v)?));
+            let result = connector.call(&temp, &r, demo, RPC_TIMEOUT, &tx)
+                .and_then(|(v, _)| Ok(serde_json::from_value(v)?));
             let _ = tx.send(match result {
                 Ok(session) => Message::Paired(session),
                 Err(e) => Message::Error(e.to_string(), transient(&e), false),
@@ -587,14 +597,22 @@ impl Mobile {
     }
     /// User-started command: always allowed, even while a silent refresh is in flight.
     fn command(&mut self, op: &str, payload: Value) {
-        self.dispatch(op, payload, false);
+        if op == "status" {
+            self.connector.retry_lan();
+        }
+        self.dispatch(op, payload, false, RPC_TIMEOUT);
     }
     /// Silent refresh: skipped while anything else is running.
-    fn poll(&mut self) {
-        self.dispatch("status", json!({}), true);
+    fn poll(&mut self, urgent: bool) {
+        let timeout = if urgent || !self.probed {
+            Duration::from_secs(3)
+        } else {
+            RPC_TIMEOUT
+        };
+        self.dispatch("status", json!({}), true, timeout);
     }
-    fn dispatch(&mut self, op: &str, payload: Value, background: bool) {
-        if self.busy || (background && self.polling) {
+    fn dispatch(&mut self, op: &str, payload: Value, background: bool, timeout: Duration) {
+        if self.busy || (background && self.background.running()) {
             return;
         }
         let Some(session) = self.session.clone() else {
@@ -603,25 +621,20 @@ impl Mobile {
         self.seq += 1;
         let seq = self.seq;
         let r = session.request(op, payload);
-        let node = self.node.clone();
+        let connector = self.connector.clone();
         let tx = self.tx.clone();
         let demo = self.demo;
-        let op = op.to_string();
+        let logs = op == "logs";
         if background {
-            self.polling = true;
+            self.background.status = Some(seq);
         } else {
             self.busy = true;
             self.error.clear();
             self.error_from_poll = false;
         }
         std::thread::spawn(move || {
-            let result =
-                prepare_network(&node, demo, &tx).and_then(|_| call(node, &session, &r, demo));
-            let _ = tx.send(match result {
-                Ok(v) if op == "logs" => Message::Logs(v),
-                Ok(v) => Message::Status(v, seq, background),
-                Err(e) => Message::Error(e.to_string(), transient(&e), background),
-            });
+            let result = connector.call(&session, &r, demo, timeout, &tx);
+            let _ = tx.send(Message::Reply(result, seq, background, logs));
         });
     }
     fn configuration(&self) -> Value {
@@ -631,13 +644,11 @@ impl Mobile {
     fn messages(&mut self) {
         while let Ok(message) = self.rx.try_recv() {
             if let Message::NetworkInfo(v) = message {
-                self.network = v;
+                self.apply_network(v);
                 continue;
             }
-            self.last_poll = Instant::now();
             match message {
                 Message::Node(node) => {
-                    self.busy = false;
                     #[cfg(debug_assertions)]
                     {
                         *TEST_NODE
@@ -647,26 +658,21 @@ impl Mobile {
                             Some(node.clone());
                     }
                     self.node = Some(node);
-                    self.error.clear();
-                    self.last_poll = Instant::now() - Duration::from_secs(5);
                 }
                 Message::Network(v) => {
-                    self.polling = false;
-                    #[cfg(debug_assertions)]
-                    {
-                        *NETWORK_TEST_STATE
-                            .get_or_init(Default::default)
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            v["BackendState"].as_str().unwrap_or("").into();
-                    }
+                    self.last_poll = Instant::now();
+                    self.background.network = false;
                     self.apply_network(v);
+                    if self.error_from_poll {
+                        self.error.clear();
+                        self.error_from_poll = false;
+                    }
                 }
                 Message::NetworkOp(v) => {
                     self.busy = false;
-                    self.polling = false;
                     self.error.clear();
                     self.apply_network(v);
+                    self.refresh_requested = true;
                 }
                 Message::Paired(session) => {
                     self.busy = false;
@@ -675,79 +681,54 @@ impl Mobile {
                         .and_then(|s| java_string("storeSession", Some(&s)).ok())
                     {
                         Some(_) => {
+                            self.demo = cfg!(debug_assertions) && is_demo_address(session.ip);
                             self.session = Some(session);
                             self.phrase.clear();
                             self.error.clear();
-                            self.last_poll = Instant::now() - Duration::from_secs(5);
+                            self.refresh_requested = true;
                         }
                         None => self.error = "Cannot securely store this device pairing".into(),
                     }
                 }
-                Message::Status(v, seq, background) => {
-                    self.probed = true;
+                Message::Reply(result, seq, background, logs) => {
                     if background {
-                        self.polling = false;
+                        if !self.background.finish_status(seq) {
+                            continue;
+                        }
                     } else {
                         self.busy = false;
                     }
                     // A refresh that was started before a later command must not overwrite
                     // that command's newer result.
-                    if seq >= self.applied {
-                        self.applied = seq;
-                        let new_resume = v["last_resume"].as_u64();
-                        let had_status = self.last_ok.is_some() || self.from_saved;
-                        let was_lost = std::mem::take(&mut self.lost);
-                        let by_system = v["history"]
-                            .as_array()
-                            .and_then(|h| h.last())
-                            .is_some_and(|r| r["source"] == "system");
-                        if had_status {
-                            if new_resume.is_some_and(|n| self.seen_resume.is_none_or(|o| n > o)) {
-                                self.banner = Some((
-                                    if by_system {
-                                        "Laptop woke up and is back online. It was put to sleep from the system, not by RTC Sleeper."
-                                    } else {
-                                        "Laptop woke up and is back online"
-                                    }
-                                    .into(),
-                                    Instant::now(),
-                                ));
-                            } else if was_lost {
-                                self.banner =
-                                    Some(("Laptop is back online".into(), Instant::now()));
+                    if seq < self.applied {
+                        continue;
+                    }
+                    self.last_poll = Instant::now();
+                    self.applied = seq;
+                    match result {
+                        Ok((v, route)) => {
+                            if logs {
+                                self.logs = serde_json::to_string_pretty(&v).unwrap_or_default();
+                            } else {
+                                self.apply_laptop_status(v);
+                            }
+                            self.cache_dirty = true;
+                            self.last_ok = Some(Instant::now());
+                            self.last_route = Some(route);
+                            if !background || self.error_from_poll {
+                                self.error.clear();
+                                self.error_from_poll = false;
                             }
                         }
-                        if new_resume.is_some() {
-                            self.seen_resume = new_resume;
-                        }
-                        self.state = v;
-                        let incoming = self.state["history"]
-                            .as_array()
-                            .cloned()
-                            .unwrap_or_default();
-                        merge_history(&mut self.history, &incoming, MAX_HISTORY);
-                        self.data_epoch = Some(now());
-                        self.from_saved = false;
-                        self.cache_dirty = true;
-                        self.last_ok = Some(Instant::now());
-                        if !background || self.error_from_poll {
-                            self.error.clear();
-                            self.error_from_poll = false;
+                        Err(error) => {
+                            self.connection_error(error.to_string(), transient(&error), background);
                         }
                     }
-                }
-                Message::Logs(v) => {
-                    self.busy = false;
-                    self.logs = serde_json::to_string_pretty(&v).unwrap_or_default();
-                    self.cache_dirty = true;
-                    self.last_ok = Some(Instant::now());
                 }
                 Message::Error(e, is_transient, background) => {
-                    if e != NETWORK_STARTING {
-                        self.probed = true;
-                    }
+                    self.last_poll = Instant::now();
                     if background {
-                        self.polling = false;
+                        self.background.network = false;
                     } else {
                         self.busy = false;
                     }
@@ -759,32 +740,69 @@ impl Mobile {
                             .unwrap_or_else(std::sync::PoisonError::into_inner) =
                             format!("error: {e}");
                     }
-                    if background && e == NETWORK_STARTING {
-                        // Normal while the saved login is restored right after the app opens.
-                        continue;
-                    }
-                    if background && self.last_ok.is_some() {
-                        self.lost = true;
-                    }
-                    if background && is_transient {
-                        // A passing hiccup during a silent refresh: keep the last known status.
-                        // "Connection lost" appears by itself if it lasts.
-                        continue;
-                    }
-                    self.error = if is_transient {
-                        if sleeping_until(&self.state, false, now()).is_some() {
-                            "No answer. The laptop is probably asleep.".into()
-                        } else {
-                            "Laptop connection timed out or was interrupted. Refresh status to retry. No action was automatically repeated.".into()
-                        }
-                    } else {
-                        e
-                    };
-                    self.error_from_poll = background;
+                    self.connection_error(e, is_transient, background);
                 }
                 Message::NetworkInfo(_) => unreachable!(),
             }
         }
+    }
+
+    fn apply_laptop_status(&mut self, status: Value) {
+        let new_resume = status["last_resume"].as_u64();
+        let had_status = self.last_ok.is_some() || self.from_saved;
+        let was_lost = std::mem::take(&mut self.lost);
+        let by_system = status["history"]
+            .as_array()
+            .and_then(|h| h.last())
+            .is_some_and(|r| r["source"] == "system");
+        if had_status {
+            if new_resume.is_some_and(|n| self.seen_resume.is_none_or(|o| n > o)) {
+                let banner = if by_system {
+                    "Laptop woke up and is back online. It was put to sleep from the system, not by RTC Sleeper."
+                } else {
+                    "Laptop woke up and is back online"
+                };
+                self.banner = Some((banner.into(), Instant::now()));
+            } else if was_lost {
+                self.banner = Some(("Laptop is back online".into(), Instant::now()));
+            }
+        }
+        if new_resume.is_some() {
+            self.seen_resume = new_resume;
+        }
+        if let Some(incoming) = status["history"].as_array() {
+            merge_history(&mut self.history, incoming, MAX_HISTORY);
+        }
+        self.state = status;
+        self.probed = true;
+        self.data_epoch = Some(now());
+        self.from_saved = false;
+    }
+
+    fn connection_error(&mut self, error: String, is_transient: bool, background: bool) {
+        if error != NETWORK_STARTING {
+            self.probed = true;
+        } else if background {
+            // Saved Tailscale credentials may still be restoring. The next poll follows promptly.
+            return;
+        }
+        if background && self.last_ok.is_some() {
+            self.lost = true;
+        }
+        if background && is_transient {
+            // Keep the last verified state during brief failures; automatic polling continues.
+            return;
+        }
+        self.error = if is_transient {
+            if sleeping_until(&self.state, false, now()).is_some() {
+                "No answer. The laptop is probably asleep.".into()
+            } else {
+                "Laptop connection timed out or was interrupted. Check status before sending another command.".into()
+            }
+        } else {
+            error
+        };
+        self.error_from_poll = background;
     }
 }
 
@@ -857,6 +875,12 @@ impl eframe::App for Mobile {
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.messages();
+        let generation = CONNECTION_CHANGES.load(Ordering::Relaxed);
+        if generation != self.network_generation {
+            self.network_generation = generation;
+            self.refresh_requested = true;
+            self.connector.retry_lan();
+        }
         let inputs = INPUT
             .get_or_init(Default::default)
             .lock()
@@ -867,12 +891,11 @@ impl eframe::App for Mobile {
             if let Some(saved) = code.strip_prefix("session:") {
                 if cfg!(debug_assertions) {
                     if let Ok(session) = serde_json::from_str::<Session>(saved) {
-                        if session.ip.is_loopback()
-                            || session.ip == std::net::Ipv4Addr::new(10, 0, 2, 2)
-                        {
+                        if is_demo_address(session.ip) {
+                            self.applied = self.seq + 1;
                             self.demo = true;
                             self.session = Some(session);
-                            self.last_poll = Instant::now() - Duration::from_secs(5);
+                            self.refresh_requested = true;
                         }
                     }
                 }
@@ -898,24 +921,37 @@ impl eframe::App for Mobile {
         // Believed asleep: do not knock until the wake time (or the user presses Refresh).
         let asleep = self.probed && sleeping_until(&self.state, reachable, now()).is_some();
         let lost_for = self.last_ok.map_or(self.started.elapsed(), |t| t.elapsed());
-        let interval = if reachable {
-            5
-        } else if lost_for < Duration::from_secs(90) {
-            3
-        } else {
-            15 // unreachable for a while: stop draining the battery with 3 s retries
-        };
-        if !asleep
-            && !self.busy
-            && !self.polling
-            && self.confirm.is_none()
-            && self.last_poll.elapsed() > Duration::from_secs(interval)
+        let phase = network_phase(self.network["BackendState"].as_str().unwrap_or("Starting"));
+        let interval = if reachable && !self.lost {
+            Duration::from_secs(5)
+        } else if !self.demo
+            && (phase == NetworkPhase::Connecting && self.error.is_empty()
+                || (phase == NetworkPhase::SignedOut && self.session.is_some()
+                    && self.started.elapsed() < Duration::from_secs(8)))
         {
+            Duration::from_millis(400)
+        } else if self.session.is_none() || (!self.demo && phase == NetworkPhase::SignedOut) {
+            Duration::from_secs(5)
+        } else if lost_for < Duration::from_secs(90) {
+            Duration::from_millis(1500)
+        } else {
+            Duration::from_secs(15)
+        };
+        if self.refresh_requested && !self.busy && self.confirm.is_none() {
+            self.background.supersede_status();
+        }
+        if (self.refresh_requested || !asleep)
+            && !self.busy
+            && !self.background.running()
+            && self.confirm.is_none()
+            && (self.refresh_requested || self.last_poll.elapsed() >= interval)
+        {
+            let urgent = std::mem::take(&mut self.refresh_requested);
             self.last_poll = Instant::now();
             if self.session.is_some() {
-                self.poll();
+                self.poll(urgent);
             } else {
-                self.network_status();
+                self.read_network(true);
             }
         }
         self.render(ctx);
@@ -925,10 +961,13 @@ impl eframe::App for Mobile {
                 .get_or_init(Default::default)
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                json!({"busy":self.busy,"status":self.state["status"],"error":self.error})
+                json!({"busy":self.busy,"polling":self.background.running(),"status":self.state["status"],
+                       "error":self.error,"lost":self.lost,"generation":self.network_generation,
+                       "route":self.last_route.map(|route| format!("{route:?}"))})
                     .to_string();
         }
-        ctx.request_repaint_after(Duration::from_millis(250));
+        let repaint = if self.background.running() || self.busy { 100 } else { 250 };
+        ctx.request_repaint_after(Duration::from_millis(repaint));
     }
 }
 #[no_mangle]
