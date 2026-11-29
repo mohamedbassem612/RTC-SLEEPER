@@ -11,6 +11,8 @@ import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import android.view.View;
 import android.view.WindowInsets;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 import com.google.zxing.integration.android.IntentIntegrator;
 import com.google.zxing.integration.android.IntentResult;
 import java.nio.charset.StandardCharsets;
@@ -25,6 +27,7 @@ public final class MainActivity extends NativeActivity {
     static { System.loadLibrary("rtc_sleeper_android"); }
     private AppUpdates updates;
     private LanDiscovery lan;
+    private OnBackInvokedCallback backCallback;
     private native void nativeScan(String code);
     private native void nativeSetInsets(int left, int top, int right, int bottom);
     private native void nativeConnectionChanged();
@@ -42,6 +45,11 @@ public final class MainActivity extends NativeActivity {
             throw new IllegalStateException("Cannot initialize native private storage", ex);
         }
         super.onCreate(state);
+        if (Build.VERSION.SDK_INT >= 33) {
+            backCallback = this::dispatchBack;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
+        }
         if (Build.VERSION.SDK_INT < 35) {
             getWindow().setStatusBarColor(0xff000000);
             getWindow().setNavigationBarColor(0xff000000);
@@ -75,8 +83,9 @@ public final class MainActivity extends NativeActivity {
         super.onPause();
     }
     @Override public void onBackPressed() {
-        nativeBackPressed();
+        if (Build.VERSION.SDK_INT < 33) dispatchBack();
     }
+    private void dispatchBack() { nativeBackPressed(); }
     public String showUpdates() {
         runOnUiThread(() -> updates.check(true));
         return "";
