@@ -32,6 +32,9 @@ static ACTIVITY: OnceLock<Mutex<Option<AndroidApp>>> = OnceLock::new();
 static WINDOW_INSETS: Mutex<[i32; 4]> = Mutex::new([0; 4]);
 static CONNECTION_CHANGES: AtomicU64 = AtomicU64::new(0);
 static BACK_PRESSED: AtomicU64 = AtomicU64::new(0);
+static REPAINT_CTX: OnceLock<egui::Context> = OnceLock::new();
+/// Layout is designed for this shortest-side width in dp; the UI scales relative to it.
+const REFERENCE_DP: f32 = 390.;
 #[cfg(debug_assertions)]
 static NETWORK_TEST_STATE: OnceLock<Mutex<String>> = OnceLock::new();
 #[cfg(debug_assertions)]
@@ -128,6 +131,9 @@ pub extern "system" fn Java_com_mohamedbassem_rtcsleeper_MainActivity_nativeBack
     _: JObject,
 ) {
     BACK_PRESSED.fetch_add(1, Ordering::Relaxed);
+    if let Some(ctx) = REPAINT_CTX.get() {
+        ctx.request_repaint();
+    }
 }
 
 #[no_mangle]
@@ -330,6 +336,7 @@ struct Mobile {
 }
 impl Mobile {
     fn new(ctx: &egui::Context) -> Self {
+        let _ = REPAINT_CTX.set(ctx.clone());
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::BLACK;
         visuals.window_fill = Color32::BLACK;
@@ -947,8 +954,43 @@ fn time_fields(ui: &mut egui::Ui, name: &str, h: &mut i32, m: &mut i32, pm: &mut
         }
     });
 }
+impl Mobile {
+    /// Scales the whole UI with the screen's shortest side (in dp), so small phones and
+    /// tablets keep the same proportions as the reference phone.
+    fn apply_screen_scale(&self, ctx: &egui::Context) {
+        let native = ctx
+            .input(|i| i.viewport().native_pixels_per_point)
+            .unwrap_or(1.)
+            .max(0.1);
+        let size = ctx.viewport_rect().size() * ctx.pixels_per_point();
+        let short_dp = size.x.min(size.y) / native;
+        if short_dp < 100. {
+            return;
+        }
+        let zoom = ((short_dp / REFERENCE_DP).clamp(0.8, 1.6) * 20.).round() / 20.;
+        if (ctx.zoom_factor() - zoom).abs() > 0.001 {
+            ctx.set_zoom_factor(zoom);
+        }
+    }
+}
 impl eframe::App for Mobile {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        // NativeActivity's winit input queue consumes Back before Java can receive it.
+        input.events.retain(|event| {
+            if let egui::Event::Key {
+                key: egui::Key::BrowserBack,
+                pressed,
+                ..
+            } = event
+            {
+                if !pressed {
+                    BACK_PRESSED.fetch_add(1, Ordering::Relaxed);
+                }
+                false
+            } else {
+                true
+            }
+        });
         let [left, top, right, bottom] = *WINDOW_INSETS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -963,16 +1005,11 @@ impl eframe::App for Mobile {
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.messages();
+        self.apply_screen_scale(ctx);
         let back = BACK_PRESSED.swap(0, Ordering::Relaxed);
-        if back > 0 && self.screen == ui::Screen::Settings {
-            if self.settings_section == ui::UPDATES {
-                self.settings_section = ui::ABOUT;
-            } else if self.settings_section == ui::ADD_LAPTOP {
-                self.error.clear();
-                self.settings_section = ui::MY_DEVICES;
-            } else if self.settings_section != 0 {
-                self.settings_section = 0;
-            }
+        if back > 0 && !self.handle_back() {
+            // Nothing left to close: behave like a normal launcher app.
+            let _ = java_string("exitApp", None);
         }
         let generation = CONNECTION_CHANGES.load(Ordering::Relaxed);
         if generation != self.network_generation {

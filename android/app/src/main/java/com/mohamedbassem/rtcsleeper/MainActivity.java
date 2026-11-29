@@ -86,6 +86,11 @@ public final class MainActivity extends NativeActivity {
         if (Build.VERSION.SDK_INT < 33) dispatchBack();
     }
     private void dispatchBack() { nativeBackPressed(); }
+    /** Called from Rust when back has nothing left to close. */
+    public String exitApp() {
+        runOnUiThread(() -> moveTaskToBack(true));
+        return "";
+    }
     public String showUpdates() {
         runOnUiThread(() -> updates.check(true));
         return "";

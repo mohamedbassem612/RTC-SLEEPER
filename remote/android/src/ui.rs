@@ -406,6 +406,47 @@ impl Mobile {
         }
     }
 
+    /// Handles the Android back gesture/button. Returns false when nothing is left to
+    /// close, so the caller can send the app to the background.
+    pub(super) fn handle_back(&mut self) -> bool {
+        if self.confirm.is_some() {
+            self.confirm = None;
+            return true;
+        }
+        if self.details_open {
+            self.details_open = false;
+            return true;
+        }
+        if self.sleep_sheet {
+            self.cancel_edit();
+            return true;
+        }
+        match self.screen {
+            Screen::Home => false,
+            Screen::Schedule => {
+                self.cancel_edit();
+                true
+            }
+            Screen::History => {
+                self.screen = Screen::Home;
+                true
+            }
+            Screen::Settings => {
+                if self.settings_section == UPDATES {
+                    self.settings_section = ABOUT;
+                } else if self.settings_section == ADD_LAPTOP {
+                    self.error.clear();
+                    self.settings_section = MY_DEVICES;
+                } else if self.settings_section != 0 {
+                    self.settings_section = 0;
+                } else {
+                    self.screen = Screen::Home;
+                }
+                true
+            }
+        }
+    }
+
     fn cancel_edit(&mut self) {
         self.sleep_sheet = false;
         if let Some(f) = self.draft_backup.take() {
