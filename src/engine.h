@@ -19,10 +19,17 @@ class Host {
   public:
     virtual ~Host() = default;
     virtual qint64 now() const;
+#ifdef Q_OS_WIN
+    virtual Alarm alarm() const = 0;
+    virtual void arm(qint64 stamp) = 0;
+    virtual void clear() = 0;
+    virtual void suspend() = 0;
+#else
     virtual Alarm alarm() const;
     virtual void arm(qint64 stamp);
     virtual void clear();
     virtual void suspend();
+#endif
 };
 QString run(const QString &program, const QStringList &args, int timeout = 35000);
 class Engine {
@@ -41,7 +48,7 @@ class Engine {
     void tick();
     void resumed();
     void sleeping(); // pre-suspend hook: records when the laptop went to sleep
-    void startup();
+    void startup(bool pauseActive = false);
     void event(const QString &action, QJsonObject details = {});
 };
 } // namespace Sleeper

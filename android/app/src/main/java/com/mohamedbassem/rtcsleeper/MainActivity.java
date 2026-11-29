@@ -28,6 +28,7 @@ public final class MainActivity extends NativeActivity {
     private native void nativeScan(String code);
     private native void nativeSetInsets(int left, int top, int right, int bottom);
     private native void nativeConnectionChanged();
+    private native void nativeBackPressed();
     // Implemented only in debug Rust binaries; no credentials are returned.
     public native String nativeNetworkTestState();
     public native String nativeConnectionTestState();
@@ -72,6 +73,9 @@ public final class MainActivity extends NativeActivity {
         lan.pause();
         updates.pause();
         super.onPause();
+    }
+    @Override public void onBackPressed() {
+        nativeBackPressed();
     }
     public String showUpdates() {
         runOnUiThread(() -> updates.check(true));

@@ -3,11 +3,13 @@
 #include <QJsonDocument>
 #include <QDateTime>
 #include <QProcess>
+#include <QStandardPaths>
 #include <mutex>
 namespace Sleeper {
 QJsonObject userActor(QString source) {
     return {{"kind", "user"}, {"name", "User"}, {"model", ""}, {"source", source}};
 }
+#ifndef Q_OS_WIN
 QJsonObject Client::status() {
     Host host;
     Engine e("/var/lib/sleep-scheduler", host);
@@ -72,12 +74,18 @@ QJsonObject Client::request(QString op, QJsonObject payload, QJsonObject actor) 
                                      " Install the engine to enable scheduling."));
     return reply["state"].toObject();
 }
+#endif
 QJsonArray Client::logs(int limit) {
+#ifdef Q_OS_WIN
+    const auto root = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+#else
+    const QString root = "/var/lib/sleep-scheduler";
+#endif
     if (limit < 1 || limit > 2000)
         fail("Log limit must be 1–2000.");
     QList<QJsonObject> records;
     for (auto name : {"events.previous.jsonl", "events.jsonl"}) {
-        QFile f(QString("/var/lib/sleep-scheduler/") + name);
+        QFile f(root + "/" + name);
         if (!f.exists())
             continue;
         if (!f.open(QIODevice::ReadOnly))

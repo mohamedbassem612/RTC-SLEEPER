@@ -420,9 +420,15 @@ void Window::build() {
     pages_->addWidget(form_);
     pages_->addWidget(dashboard_);
     root->addWidget(pages_, 1);
+#ifdef Q_OS_WIN
+    root->addWidget(label(text("Keep RTC Sleeper open for scheduled sleep and wake.",
+                               "اترك RTC Sleeper مفتوحًا لتنفيذ مواعيد السكون والإيقاظ."),
+                          "muted"));
+#else
     root->addWidget(label(text("Closing this window keeps an activated schedule running.",
                                "غلق النافذة يترك الجدول المفعّل يعمل."),
                           "muted"));
+#endif
     setConfig(last_);
     building_ = false;
     if (state_["config"].isObject() && !editing_)
@@ -818,10 +824,12 @@ void Window::logsDialog() {
     d.setWindowTitle(text("Activity Logs", "سجل النشاط"));
     d.resize(840, 540);
     auto *l = new QVBoxLayout(&d);
+#ifndef Q_OS_WIN
     l->addWidget(label(
         text("Agent/model labels are self-declared; OS UID is recorded separately.",
              "أسماء الـagent والموديل بيانات يقدّمها صاحب الطلب؛ مستخدم النظام يُسجّل بشكل منفصل."),
         "muted"));
+#endif
     auto *body = new QTextEdit;
     body->setReadOnly(true);
     l->addWidget(body);
@@ -1082,7 +1090,11 @@ void Window::remoteDialog() {
 void Window::settingsDialog() {
     QDialog d(this);
     d.setWindowTitle(text("Settings", "الإعدادات"));
+#ifdef Q_OS_WIN
+    d.setFixedSize(440, 230);
+#else
     d.setFixedSize(440, 500);
+#endif
     auto *l = new QVBoxLayout(&d);
     l->setContentsMargins(24, 24, 24, 24);
     l->addWidget(label(text("Language", "اللغة"), "heading"));
@@ -1090,6 +1102,7 @@ void Window::settingsDialog() {
     lang->addItems({"English", "العربية"});
     lang->setCurrentIndex(arabic_ ? 1 : 0);
     l->addWidget(lang);
+#ifndef Q_OS_WIN
     l->addWidget(label(text("Private network (Tailscale)", "الشبكة الخاصة (Tailscale)"), "heading"));
     auto *netStatus = label("", "muted");
     netStatus->setWordWrap(true);
@@ -1173,12 +1186,15 @@ void Window::settingsDialog() {
     connect(&netTimer, &QTimer::timeout, &d, [&] { refreshNetwork(true); });
     refreshNetwork(false);
     netTimer.start();
+#endif
     auto *logs = button(text("Activity Logs", "سجل النشاط"));
     l->addWidget(logs);
     connect(logs, &QPushButton::clicked, this, &Window::logsDialog);
+#ifndef Q_OS_WIN
     auto *remote = button(text("Remote Control · Android", "التحكم عن بعد · أندرويد"));
     l->addWidget(remote);
     connect(remote, &QPushButton::clicked, this, &Window::remoteDialog);
+#endif
     auto *close = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
     l->addWidget(close);
     connect(close, &QDialogButtonBox::accepted, &d, &QDialog::accept);

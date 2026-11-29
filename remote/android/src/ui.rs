@@ -7,8 +7,10 @@ const GREEN: Color32 = Color32::from_rgb(74, 222, 111);
 const BLUE: Color32 = Color32::from_rgb(78, 171, 255);
 const RED: Color32 = Color32::from_rgb(255, 97, 112);
 const YELLOW: Color32 = Color32::from_rgb(255, 195, 49);
-const ABOUT: usize = 6;
-const UPDATES: usize = 7;
+pub(super) const MY_DEVICES: usize = 2;
+pub(super) const ADD_LAPTOP: usize = 3;
+pub(super) const ABOUT: usize = 6;
+pub(super) const UPDATES: usize = 7;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Screen {
@@ -429,11 +431,21 @@ impl Mobile {
                     Screen::Home => "RTC-SLEEPER",
                     Screen::Schedule => "Set Sleep Schedule",
                     Screen::History => "Sleep History",
+                    Screen::Settings if self.settings_section == MY_DEVICES => "My Devices",
+                    Screen::Settings if self.settings_section == ADD_LAPTOP => "Add Laptop",
                     Screen::Settings if self.settings_section == ABOUT => "About",
                     Screen::Settings if self.settings_section == UPDATES => "Updates",
                     Screen::Settings => "Settings",
                 };
                 ui.label(RichText::new(title).size(21.).strong());
+                if let Some(session) = &self.session {
+                    if matches!(
+                        self.screen,
+                        Screen::Home | Screen::Schedule | Screen::History
+                    ) {
+                        ui.small(format!("Laptop · {}:{}", session.ip, session.port));
+                    }
+                }
             });
         let tabs = [
             (Screen::Home, "Home", 0),
@@ -510,7 +522,11 @@ impl Mobile {
                 );
                 content.set_opacity(opacity);
                 egui::ScrollArea::vertical()
-                    .id_salt((self.screen as usize, section))
+                    .id_salt((
+                        self.screen as usize,
+                        section,
+                        self.session.as_ref().map(|s| (s.ip, s.port)),
+                    ))
                     .show(&mut content, |ui| {
                         ui.set_max_width(ui.available_width().min(560.));
                         if self.demo {
@@ -522,7 +538,18 @@ impl Mobile {
                                 ui.label("Connecting…");
                             });
                         }
-                        self.warnings_ui(ui);
+                        if self.screen == Screen::Home && self.session.is_some() && button(ui, "My Devices", false) {
+                            self.screen = Screen::Settings;
+                            self.settings_section = MY_DEVICES;
+                            return;
+                        }
+                        if self.adding_laptop() {
+                            if !self.error.is_empty() {
+                                ui.colored_label(RED, &self.error);
+                            }
+                        } else {
+                            self.warnings_ui(ui);
+                        }
                         match self.screen {
                             Screen::Home if self.session.is_none() => self.connect_ui(ui),
                             Screen::Home => self.home_ui(ui),
@@ -630,24 +657,26 @@ impl Mobile {
     }
 
     fn connect_ui(&mut self, ui: &mut egui::Ui) {
-        ui.vertical_centered(|ui| {
-            ui.add_space(12.);
-            ui.heading("Connect Laptop");
-            ui.label("Link your laptop to control sleep\nand wake using RTC.");
-            hero(ui, "pair", ACCENT);
-        });
-        card(ui, |ui| {
-            for (n, t) in [
-                ("1", "Sign in to Tailscale"),
-                ("2", "Scan the QR code from your laptop"),
-                ("3", "Approve the connection on your laptop"),
-            ] {
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(ACCENT, n);
-                    ui.label(t);
-                });
-            }
-        });
+        if !self.adding_laptop() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(12.);
+                ui.heading("Connect Laptop");
+                ui.label("Link your laptop to control sleep\nand wake using RTC.");
+                hero(ui, "pair", ACCENT);
+            });
+            card(ui, |ui| {
+                for (n, t) in [
+                    ("1", "Sign in to Tailscale"),
+                    ("2", "Scan the QR code from your laptop"),
+                    ("3", "Approve the connection on your laptop"),
+                ] {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(ACCENT, n);
+                        ui.label(t);
+                    });
+                }
+            });
+        }
         let phase = network_phase(self.network["BackendState"].as_str().unwrap_or("Starting"));
         if phase != NetworkPhase::Running {
             if button(
@@ -1077,8 +1106,8 @@ impl Mobile {
                     vec![(1, "Tailscale", "Private network & sign-in")],
                 ),
                 (
-                    "Laptop",
-                    vec![(2, "My Laptop", "Connection, approval & pairing")],
+                    "Devices",
+                    vec![(MY_DEVICES, "My Devices", "Select, add or forget a laptop")],
                 ),
                 ("App", vec![(5, "Advanced", "Logs & saved data")]),
                 (
@@ -1096,15 +1125,6 @@ impl Mobile {
                     }
                 });
             }
-            return;
-        }
-        let (parent, back) = if self.settings_section == UPDATES {
-            (ABOUT, "Back to About")
-        } else {
-            (0, "All Settings")
-        };
-        if self.settings_section != ABOUT && button(ui, back, false) {
-            self.settings_section = parent;
             return;
         }
         match self.settings_section {
@@ -1159,31 +1179,45 @@ impl Mobile {
                     });
                 });
             }
-            2 => {
-                card(ui, |ui| {
-                    ui.heading("My Laptop");
-                    if let Some(s) = &self.session {
-                        ui.label(format!("Device ID: {}", device_id(s)));
-                        ui.label(if self.online() {
-                            "Online · Awake"
-                        } else {
-                            "Offline · Last confirmed data"
-                        });
-                        if button(ui, "Connection Details", false) {
-                            self.details_open = true;
+            MY_DEVICES => {
+                if !self.busy && button(ui, "Add Laptop", true) {
+                    self.error.clear();
+                    self.error_from_poll = false;
+                    self.applied = self.seq + 1;
+                    self.background.supersede_status();
+                    self.refresh_requested = true;
+                    self.settings_section = ADD_LAPTOP;
+                }
+                let mut select = None;
+                for (index, laptop) in self.laptops.iter().enumerate() {
+                    let selected = self
+                        .session
+                        .as_ref()
+                        .is_some_and(|current| same_laptop(current, laptop));
+                    card(ui, |ui| {
+                        ui.label(RichText::new(format!("{}:{}", laptop.ip, laptop.port)).strong());
+                        if selected {
+                            ui.label("Selected laptop");
+                            if button(ui, "Connection Details", false) {
+                                self.details_open = true;
+                            }
+                            if !self.busy && button(ui, "Forget Laptop", false) {
+                                self.confirm = Some(("forget".into(), json!({})));
+                            }
+                        } else if !self.busy && button(ui, "Select Laptop", false) {
+                            select = Some(index);
                         }
-                        if !self.busy && !self.background.running() && button(ui, "Forget Laptop", false) {
-                            self.confirm = Some(("forget".into(), json!({})));
-                        }
-                    } else {
-                        ui.label("No laptop paired.");
-                        if button(ui, "Connect Laptop", true) {
-                            self.screen = Screen::Home;
-                        }
-                    }
-                    ui.small("Device approval and remote-access permissions are managed on the laptop in Settings > Remote Control.");
-                });
+                    });
+                }
+                if let Some(index) = select {
+                    self.select_laptop(index);
+                    return;
+                }
+                if self.laptops.is_empty() {
+                    ui.label("No laptop paired.");
+                }
             }
+            ADD_LAPTOP => self.connect_ui(ui),
             5 => {
                 card(ui, |ui| {
                     ui.heading("Advanced");
@@ -1199,7 +1233,7 @@ impl Mobile {
                     if !self.busy && !self.background.running() && button(ui, "Clear Saved Data", false) {
                         self.confirm = Some(("clear".into(), json!({})));
                     }
-                    ui.small("Clears local schedules, cached status, history and logs. Pairing and the laptop's actual schedule are retained.");
+                    ui.small("Clears the selected laptop’s saved form, cached status, history and logs. Its pairing and actual schedule are retained.");
                 });
             }
             ABOUT => {
@@ -1428,7 +1462,7 @@ impl Mobile {
             "cancel" if self.state["without_wake"] == true=>("Cancel Sleep?","Stop the current Sleep Now request?","Cancel Sleep"),
             "cancel"=>("Remove Schedule?","Remove the current schedule and its associated wake alarm?","Remove"),
             "forget"=>("Forget Laptop?","Remove this laptop from your phone? Access on the laptop must be revoked separately.","Forget"),
-            "clear"=>("Clear Saved Data?","Delete locally saved schedules, history, and logs?","Clear Data"),
+            "clear"=>("Clear Saved Data?","Delete the selected laptop’s saved form, cached status, history and logs?","Clear Data"),
             "signout"=>("Sign Out?","Sign in again to control your laptop over Tailscale.","Sign Out"),
             _=>("Resume Schedule?","Recalculate the next future sleep cycle and arm its RTC wake alarm?","Resume"),
         };
@@ -1436,6 +1470,11 @@ impl Mobile {
             ui.set_max_width((ctx.content_rect().width() - 72.).min(310.));
             ui.heading(title);
             ui.label(message);
+            if op != "signout" {
+                if let Some(session) = &self.session {
+                    ui.small(format!("Laptop · {}:{}", session.ip, session.port));
+                }
+            }
             if op == "schedule" {
                 ui.label(format!(
                     "Wake: {}",
@@ -1454,7 +1493,6 @@ impl Mobile {
                     match op.as_str() {
                         "forget" => {
                             self.forget_laptop();
-                            self.screen = Screen::Home;
                         }
                         "clear" => {
                             self.clear_saved();

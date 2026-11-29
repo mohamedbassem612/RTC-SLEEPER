@@ -7,17 +7,33 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <QUuid>
 #include <cmath>
+#ifdef Q_OS_WIN
+#include <QLockFile>
+#else
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
+#endif
 
 namespace Sleeper {
 namespace {
 QJsonObject systemActor() {
     return {{"kind", "system"}, {"name", "Scheduler"}, {"source", "system"}, {"model", ""}};
 }
+#ifdef Q_OS_WIN
+class Lock {
+    QLockFile lock_;
+
+  public:
+    explicit Lock(const QString &root) : lock_(root + "/lock") {
+        if (!QDir().mkpath(root) || !lock_.tryLock(5000))
+            fail("Cannot lock scheduler state.");
+    }
+};
+#else
 class Lock {
     int fd_;
 
@@ -43,6 +59,7 @@ class Lock {
         }
     }
 };
+#endif
 bool keys(const QJsonObject &o, QStringList k) {
     auto a = o.keys();
     a.sort();
@@ -71,6 +88,7 @@ qint64 localStamp(QDate d, QString time, bool acceptGap = false) {
         return -1;
     return stamp.toSecsSinceEpoch();
 }
+#ifndef Q_OS_WIN
 // Use the first RTC that exposes a wake alarm instead of assuming rtc0.
 QString rtcName() {
     static const QString name = [] {
@@ -82,6 +100,7 @@ QString rtcName() {
     }();
     return name;
 }
+#endif
 } // namespace
 QJsonValue jsonAlarm(Alarm a) {
     return a ? QJsonValue(*a) : QJsonValue(QJsonValue::Null);
@@ -159,6 +178,7 @@ QString run(const QString &p, const QStringList &args, int timeout) {
 qint64 Host::now() const {
     return QDateTime::currentSecsSinceEpoch();
 }
+#ifndef Q_OS_WIN
 Alarm Host::alarm() const {
     QFile f("/sys/class/rtc/" + rtcName() + "/wakealarm");
     if (!f.open(QIODevice::ReadOnly))
@@ -182,6 +202,7 @@ void Host::clear() {
 void Host::suspend() {
     run("/usr/bin/systemctl", {"--no-block", "suspend"});
 }
+#endif
 void validateConfig(const QJsonObject &c) {
     if (!keys(c, {"sleep_time", "wake_time", "now", "days"}))
         fail("Invalid schedule fields.");
@@ -587,10 +608,20 @@ void Engine::resumed() {
         event("system_resumed");
     }
 }
-void Engine::startup() {
+void Engine::startup(bool pauseActive) {
     Lock lock(root_);
     auto s = stateOrRecover();
-    if (s["status"] == "sleeping" || (s["status"] == "scheduled" && s["without_wake"] == true))
+    if (pauseActive && s["config"].isObject() &&
+        (s["status"] == "scheduled" || s["status"] == "sleeping")) {
+        // Process-owned wake timers disappear when the scheduler exits.
+        auto history = s["history"].toArray();
+        closeRecord(history, host_.now(), "interrupted");
+        s["history"] = history;
+        clearOwned(s);
+        s["status"] = "paused";
+        s["message"] = "The scheduler was closed. Resume to schedule the next cycle.";
+        save(s);
+    } else if (s["status"] == "sleeping" || (s["status"] == "scheduled" && s["without_wake"] == true))
         finish(s, "engine_restarted");
     else
         save(s);

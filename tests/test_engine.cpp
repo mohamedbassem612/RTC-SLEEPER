@@ -51,9 +51,46 @@ static QJsonObject userRequest(QString op, QJsonObject payload, QString name = "
 static QJsonObject schedule(QJsonObject c = cfg(), bool replace = false) {
     return request("schedule", {{"config", c}, {"replace_alarm", replace}});
 }
+#ifdef Q_OS_WIN
+static bool hasEasternDstGap() {
+    const QDateTime before(QDate(2026, 3, 8), QTime(1, 0), Qt::LocalTime);
+    const QDateTime after(QDate(2026, 3, 8), QTime(4, 0), Qt::LocalTime);
+    return before.offsetFromUtc() == -5 * 3600 && after.offsetFromUtc() == -4 * 3600;
+}
+#endif
 class Tests : public QObject {
     Q_OBJECT
   private slots:
+    void restartWithProcessOwnedTimerPausesSchedule() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        FakeHost previous;
+        Engine oldEngine(dir.path(), previous);
+        auto c = cfg();
+        c["days"] = QJsonArray{6};
+        oldEngine.control(schedule(c), 1000);
+        previous.clock = oldEngine.state()["next_sleep"].toInteger();
+        oldEngine.tick();
+        QCOMPARE(oldEngine.state()["status"].toString(), QString("sleeping"));
+
+        FakeHost current;
+        current.clock = previous.clock + 90;
+        Engine engine(dir.path(), current);
+        engine.startup(true);
+        auto paused = engine.state();
+        QCOMPARE(paused["status"].toString(), QString("paused"));
+        QCOMPARE(paused["config"].toObject(), c);
+        QVERIFY(paused["expected_alarm"].isNull());
+        QCOMPARE(paused["history"].toArray().last().toObject()["wake"].toString(),
+                 QString("interrupted"));
+        engine.tick();
+        QCOMPARE(current.sleeps, 0);
+        QCOMPARE(current.arms, 0);
+
+        engine.control(request("resume", {{"replace_alarm", false}}), 1000);
+        QVERIFY(engine.state()["next_sleep"].toInteger() > current.now());
+        QCOMPARE(current.arms, 1);
+    }
     void invalidTimes() {
         for (auto value : {"73:00", "24:00", "13:99", "7:00", "08:00\n", "$(reboot)"}) {
             auto c = cfg();
@@ -83,19 +120,26 @@ class Tests : public QObject {
         QCOMPARE(QDateTime::fromSecsSinceEpoch(cycle.first).date(), QDate(2026, 11, 16));
     }
     void dst() {
+#ifdef Q_OS_WIN
+        if (!hasEasternDstGap())
+            QSKIP("This test requires the Windows Eastern time zone.");
+#else
         auto old = qgetenv("TZ");
         qputenv("TZ", "America/New_York");
         tzset();
+#endif
         auto c = cfg();
         c["sleep_time"] = "02:30";
         auto now = QDateTime(QDate(2026, 3, 8), QTime(0, 0), Qt::LocalTime).toSecsSinceEpoch();
         auto cycle = nextCycle(c, now);
         QCOMPARE(QDateTime::fromSecsSinceEpoch(cycle.first).date(), QDate(2026, 3, 9));
+#ifndef Q_OS_WIN
         if (old.isNull())
             qunsetenv("TZ");
         else
             qputenv("TZ", old);
         tzset();
+#endif
     }
     void armVerified() {
         QTemporaryDir dir;
@@ -392,20 +436,27 @@ class Tests : public QObject {
         QVERIFY(!e.state()["cycle"].toString().contains('{'));
     }
     void wakeInsideDstGapDoesNotSlipADay() {
+#ifdef Q_OS_WIN
+        if (!hasEasternDstGap())
+            QSKIP("This test requires the Windows Eastern time zone.");
+#else
         auto old = qgetenv("TZ");
         qputenv("TZ", "America/New_York");
         tzset();
+#endif
         auto c = cfg();
         c["wake_time"] = "02:30"; // does not exist on 2026-03-08
         auto now = QDateTime(QDate(2026, 3, 7), QTime(9, 0), Qt::LocalTime).toSecsSinceEpoch();
         auto cycle = nextCycle(c, now);
         QCOMPARE(QDateTime::fromSecsSinceEpoch(cycle.second).date(), QDate(2026, 3, 8));
         QVERIFY(cycle.second - cycle.first < 6 * 3600);
+#ifndef Q_OS_WIN
         if (old.isNull())
             qunsetenv("TZ");
         else
             qputenv("TZ", old);
         tzset();
+#endif
     }
     void repeatNextDay() {
         QTemporaryDir dir;

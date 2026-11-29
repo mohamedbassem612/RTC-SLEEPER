@@ -1,3 +1,4 @@
+use crate::laptops::{cache_filename, decode, same_laptop};
 use android_activity::AndroidApp;
 use anyhow::{Context, Result};
 use eframe::egui::{self, Color32, RichText, Vec2};
@@ -30,6 +31,7 @@ static INPUT: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 static ACTIVITY: OnceLock<Mutex<Option<AndroidApp>>> = OnceLock::new();
 static WINDOW_INSETS: Mutex<[i32; 4]> = Mutex::new([0; 4]);
 static CONNECTION_CHANGES: AtomicU64 = AtomicU64::new(0);
+static BACK_PRESSED: AtomicU64 = AtomicU64::new(0);
 #[cfg(debug_assertions)]
 static NETWORK_TEST_STATE: OnceLock<Mutex<String>> = OnceLock::new();
 #[cfg(debug_assertions)]
@@ -118,6 +120,14 @@ pub extern "system" fn Java_com_mohamedbassem_rtcsleeper_MainActivity_nativeConn
     _: JObject,
 ) {
     CONNECTION_CHANGES.fetch_add(1, Ordering::Relaxed);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_mohamedbassem_rtcsleeper_MainActivity_nativeBackPressed(
+    _: JNIEnv,
+    _: JObject,
+) {
+    BACK_PRESSED.fetch_add(1, Ordering::Relaxed);
 }
 
 #[no_mangle]
@@ -259,6 +269,7 @@ struct Mobile {
     node: Option<Arc<TailNode>>,
     connector: Arc<Connector>,
     session: Option<Session>,
+    laptops: Vec<Session>,
     state: Value,
     network: Value,
     tx: Sender<Message>,
@@ -340,15 +351,16 @@ impl Mobile {
             .insert(egui::TextStyle::Button, egui::FontId::proportional(17.));
         ctx.set_style(style);
         let (tx, rx) = mpsc::channel();
-        let session = java_string("loadSession", None)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Session>(&s).ok())
-            .filter(|s| tail_ip(s.ip) || cfg!(debug_assertions) && is_demo_address(s.ip));
-        let demo = cfg!(debug_assertions) && session.as_ref().is_some_and(|s| is_demo_address(s.ip));
+        let (mut laptops, legacy) = decode(&java_string("loadSession", None).unwrap_or_default());
+        laptops.retain(|s| tail_ip(s.ip) || cfg!(debug_assertions) && is_demo_address(s.ip));
+        let session = laptops.first().cloned();
+        let demo =
+            cfg!(debug_assertions) && session.as_ref().is_some_and(|s| is_demo_address(s.ip));
         let mut app = Self {
             node: None,
             connector: Arc::new(Connector::default()),
             session,
+            laptops,
             state: json!({}),
             network: json!({}),
             tx,
@@ -400,25 +412,32 @@ impl Mobile {
             refresh_requested: true,
             demo,
         };
-        if app.session.is_some() {
+        if let Some(path) = app.cache_path() {
+            if legacy && !path.exists() {
+                let _ = std::fs::rename(path.with_file_name("phone-cache.json"), &path);
+            }
             app.load_cache();
         }
         app.repeat_enabled = app.days.iter().any(|d| *d);
         app.last_form = app.form_value();
         app
     }
-    fn cache_path() -> Option<PathBuf> {
+    fn cache_path(&self) -> Option<PathBuf> {
+        let session = self.session.as_ref()?;
         activity()
             .ok()?
             .internal_data_path()
-            .map(|d| d.join("phone-cache.json"))
+            .map(|d| d.join(cache_filename(session)))
     }
     fn form_value(&self) -> Value {
         json!({"sh":self.sh,"sm":self.sm,"sp":self.sp,"wh":self.wh,"wm":self.wm,"wp":self.wp,
                "now":self.now,"days":self.days})
     }
     fn load_cache(&mut self) {
-        let Some(c) = Self::cache_path().and_then(|p| PhoneCache::read(&p).ok().flatten()) else {
+        let Some(c) = self
+            .cache_path()
+            .and_then(|p| PhoneCache::read(&p).ok().flatten())
+        else {
             return;
         };
         let f = &c.form;
@@ -453,10 +472,7 @@ impl Mobile {
     fn save_cache(&mut self) {
         self.cache_dirty = false;
         self.last_saved = Instant::now();
-        if self.session.is_none() {
-            return;
-        }
-        if let Some(path) = Self::cache_path() {
+        if let Some(path) = self.cache_path() {
             let _ = PhoneCache {
                 saved: self.data_epoch.unwrap_or(0),
                 form: self
@@ -471,7 +487,7 @@ impl Mobile {
         }
     }
     fn clear_saved(&mut self) {
-        if let Some(path) = Self::cache_path() {
+        if let Some(path) = self.cache_path() {
             PhoneCache::clear(&path);
         }
         self.state = json!({});
@@ -482,16 +498,85 @@ impl Mobile {
         self.seen_resume = None;
         self.cache_dirty = false;
     }
+    fn adding_laptop(&self) -> bool {
+        self.screen == ui::Screen::Settings && self.settings_section == ui::ADD_LAPTOP
+    }
+    fn select_laptop(&mut self, index: usize) {
+        let mut laptops = self.laptops.clone();
+        let selected = laptops.remove(index);
+        laptops.insert(0, selected);
+        self.store_laptops(laptops);
+    }
     fn forget_laptop(&mut self) {
-        let _ = java_string("storeSession", Some(""));
-        self.clear_saved();
-        self.session = None;
+        let Some(current) = self.session.as_ref() else {
+            return;
+        };
+        let path = self.cache_path();
+        let mut laptops = self.laptops.clone();
+        laptops.retain(|s| !same_laptop(s, current));
+        if self.store_laptops(laptops) {
+            if let Some(path) = path {
+                PhoneCache::clear(&path);
+            }
+        }
+    }
+    fn store_laptops(&mut self, laptops: Vec<Session>) -> bool {
+        let stored = serde_json::to_string(&laptops)
+            .ok()
+            .and_then(|s| java_string("storeSession", Some(&s)).ok());
+        if stored.is_none() {
+            self.error = "Cannot securely save the laptop list".into();
+            self.error_from_poll = false;
+            return false;
+        }
+        self.laptops = laptops;
+        self.activate_laptop(self.laptops.first().cloned());
+        true
+    }
+    fn activate_laptop(&mut self, session: Option<Session>) {
+        if self.cache_dirty {
+            self.save_cache();
+        }
+        self.connector = Arc::new(self.connector.for_another_laptop());
+        self.demo =
+            cfg!(debug_assertions) && session.as_ref().is_some_and(|s| is_demo_address(s.ip));
+        self.session = session;
+        self.state = json!({});
+        self.logs.clear();
+        self.history.clear();
+        self.data_epoch = None;
+        self.from_saved = false;
+        self.seen_resume = None;
         self.last_ok = None;
         self.last_route = None;
+        self.lost = false;
         self.probed = false;
+        self.started = Instant::now();
+        self.banner = None;
+        self.error.clear();
+        self.error_from_poll = false;
+        self.details_open = false;
+        self.sleep_sheet = false;
+        self.sleep_sheet_drag = 0.;
+        self.history_filter = 0;
+        self.schedule_enabled = true;
+        self.draft_backup = None;
+        self.open_when_ready = false;
+        self.confirm = None;
+        self.phrase.clear();
+        self.alternative_pairing = false;
+        self.now = false;
+        (self.sh, self.sm, self.sp) = (11, 0, true);
+        (self.wh, self.wm, self.wp) = (7, 0, false);
+        self.days = [false; 7];
+        self.load_cache();
+        self.repeat_enabled = self.days.iter().any(|d| *d);
+        self.last_form = self.form_value();
         self.applied = self.seq + 1;
+        self.background.supersede_status();
         self.refresh_requested = true;
-        self.connector.retry_lan();
+        self.screen = ui::Screen::Home;
+        self.settings_section = 0;
     }
     fn apply_network(&mut self, v: Value) {
         if self.open_when_ready {
@@ -581,14 +666,27 @@ impl Mobile {
             ip: ticket.ip,
             port: ticket.port,
         };
+        if self.laptops.iter().any(|laptop| same_laptop(laptop, &temp)) {
+            self.error = "This laptop is already in My Devices".into();
+            self.error_from_poll = false;
+            return;
+        }
         let name = java_string("deviceName", None).unwrap_or_else(|_| "Android phone".into());
         let r = json!({"op":"pair","code":self.phrase,"device":name});
         let connector = self.connector.clone();
         let tx = self.tx.clone();
         self.busy = true;
         std::thread::spawn(move || {
-            let result = connector.call(&temp, &r, demo, RPC_TIMEOUT, &tx)
-                .and_then(|(v, _)| Ok(serde_json::from_value(v)?));
+            let result = connector
+                .call(&temp, &r, demo, RPC_TIMEOUT, &tx)
+                .and_then(|(v, _)| {
+                    let session: Session = serde_json::from_value(v)?;
+                    anyhow::ensure!(
+                        same_laptop(&session, &temp),
+                        "Pairing returned a different laptop address"
+                    );
+                    Ok(session)
+                });
             let _ = tx.send(match result {
                 Ok(session) => Message::Paired(session),
                 Err(e) => Message::Error(e.to_string(), transient(&e), false),
@@ -676,19 +774,9 @@ impl Mobile {
                 }
                 Message::Paired(session) => {
                     self.busy = false;
-                    match serde_json::to_string(&session)
-                        .ok()
-                        .and_then(|s| java_string("storeSession", Some(&s)).ok())
-                    {
-                        Some(_) => {
-                            self.demo = cfg!(debug_assertions) && is_demo_address(session.ip);
-                            self.session = Some(session);
-                            self.phrase.clear();
-                            self.error.clear();
-                            self.refresh_requested = true;
-                        }
-                        None => self.error = "Cannot securely store this device pairing".into(),
-                    }
+                    let mut laptops = self.laptops.clone();
+                    laptops.insert(0, session);
+                    self.store_laptops(laptops);
                 }
                 Message::Reply(result, seq, background, logs) => {
                     if background {
@@ -875,6 +963,17 @@ impl eframe::App for Mobile {
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.messages();
+        let back = BACK_PRESSED.swap(0, Ordering::Relaxed);
+        if back > 0 && self.screen == ui::Screen::Settings {
+            if self.settings_section == ui::UPDATES {
+                self.settings_section = ui::ABOUT;
+            } else if self.settings_section == ui::ADD_LAPTOP {
+                self.error.clear();
+                self.settings_section = ui::MY_DEVICES;
+            } else if self.settings_section != 0 {
+                self.settings_section = 0;
+            }
+        }
         let generation = CONNECTION_CHANGES.load(Ordering::Relaxed);
         if generation != self.network_generation {
             self.network_generation = generation;
@@ -891,17 +990,13 @@ impl eframe::App for Mobile {
             if let Some(saved) = code.strip_prefix("session:") {
                 if cfg!(debug_assertions) {
                     if let Ok(session) = serde_json::from_str::<Session>(saved) {
-                        if is_demo_address(session.ip) {
-                            self.applied = self.seq + 1;
-                            self.demo = true;
-                            self.session = Some(session);
-                            self.refresh_requested = true;
+                        if !self.busy && is_demo_address(session.ip) {
+                            self.activate_laptop(Some(session));
                         }
                     }
                 }
             } else if let Some(code) = code.strip_prefix("demo:") {
                 if cfg!(debug_assertions) {
-                    self.demo = true;
                     self.phrase = code.into();
                 }
             } else {
@@ -940,7 +1035,7 @@ impl eframe::App for Mobile {
         if self.refresh_requested && !self.busy && self.confirm.is_none() {
             self.background.supersede_status();
         }
-        if (self.refresh_requested || !asleep)
+        if (self.refresh_requested || !asleep || self.adding_laptop())
             && !self.busy
             && !self.background.running()
             && self.confirm.is_none()
@@ -948,7 +1043,7 @@ impl eframe::App for Mobile {
         {
             let urgent = std::mem::take(&mut self.refresh_requested);
             self.last_poll = Instant::now();
-            if self.session.is_some() {
+            if self.session.is_some() && !self.adding_laptop() {
                 self.poll(urgent);
             } else {
                 self.read_network(true);

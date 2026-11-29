@@ -2,7 +2,9 @@
 
 [![Build and test](https://github.com/mohamedbassem612/RTC-SLEEPER/actions/workflows/build.yml/badge.svg)](https://github.com/mohamedbassem612/RTC-SLEEPER/actions/workflows/build.yml)
 
-A Linux desktop application that schedules **suspend and RTC wake**, with an AMOLED black and white interface. The GUI, CLI, privileged scheduling engine and tests are written in C++17 using Qt 6. No Python runtime is needed.
+A desktop application that schedules **suspend and RTC wake**, with an AMOLED black and white interface. The GUI, CLI, privileged scheduling engine and tests are written in C++17 using Qt 6. No Python runtime is needed.
+
+The initial Windows x64 desktop port uses Windows wake timers. See the [Windows guide](docs/WINDOWS.md) for features, power settings and portable builds.
 
 The original working Python/GTK release is preserved on the [`python-version`](https://github.com/mohamedbassem612/RTC-SLEEPER/tree/python-version) branch, including its README and successful build history.
 

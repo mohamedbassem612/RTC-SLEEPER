@@ -39,11 +39,18 @@ struct LocalEndpoints {
 
 #[derive(Default)]
 pub(super) struct Connector {
-    node: Mutex<Option<Arc<TailNode>>>,
+    node: Arc<Mutex<Option<Arc<TailNode>>>>,
     local: Mutex<LocalEndpoints>,
 }
 
 impl Connector {
+    pub(super) fn for_another_laptop(&self) -> Self {
+        Self {
+            node: self.node.clone(),
+            local: Mutex::default(),
+        }
+    }
+
     pub(super) fn retry_lan(&self) {
         self.local
             .lock()

@@ -1,0 +1,664 @@
+From 517d284d64314dc412052ef23aafede6f5cdc733 Mon Sep 17 00:00:00 2001
+From: fix <fix@local>
+Date: Sat, 21 Nov 2026 16:05:43 +0000
+Subject: [PATCH] Record who put the laptop to sleep and how it woke; sleep
+ history on the phone
+
+---
+ docs/ANDROID.md             |   2 +-
+ remote/android/src/app.rs   |  51 +++++++++++++--
+ remote/core/src/cache.rs    |  43 +++++++++++++
+ remote/core/src/presence.rs | 125 ++++++++++++++++++++++++++++++++++--
+ src/engine.cpp              |  80 ++++++++++++++++++++++-
+ src/engine.h                |   2 +-
+ tests/test_engine.cpp       |  87 +++++++++++++++++++++++++
+ 7 files changed, 376 insertions(+), 14 deletions(-)
+
+diff --git a/docs/ANDROID.md b/docs/ANDROID.md
+index 9ce643c..f9f6663 100644
+--- a/docs/ANDROID.md
++++ b/docs/ANDROID.md
+@@ -15,7 +15,7 @@ The Android UI, pairing protocol, validation and remote client are Rust. A small
+    ```
+ 
+ 3. In the desktop app select **Settings → Private network → Sign in** (the same place offers **Sign out** to switch accounts). Authenticate in your browser with your Tailscale account; pairing codes are then under **Settings → Remote Control**.
+-4. Install the signed Android APK. Open RTC Sleeper, tap **Settings → Sign in** and use the **same tailnet**, then return to the app. Sign out and **Forget this laptop** are in the same Settings screen.
++4. Install the signed Android APK. Open RTC Sleeper, tap **Settings → Sign in** and use the **same tailnet**, then return to the app. Sign out, **Forget this laptop**, the **Sleep history** list and **Clear saved data** are in the same Settings screen. Each sleep records when it started, who caused it (the user, an agent, or the system outside RTC Sleeper), when it was meant to end and how it really ended.
+ 5. On the desktop open **Settings → Remote Control**. The QR and **24-word pairing phrase** appear automatically once connected. On Android choose **Scan QR Code**, or enter/paste the phrase, then select **Pair Laptop**. Select the new phone in the desktop list and click **Allow selected**. Until approved, it cannot read status or send commands. Use the same QR/phrase to add another phone; each needs separate approval.
+ 
+ Tailscale enrollment and application pairing are separate. The QR/phrase authorizes this phone to control this laptop; it does not contain a Tailscale auth key or bypass network enrollment. Camera permission is requested only when scanning. Phrase entry works without a camera.
+diff --git a/remote/android/src/app.rs b/remote/android/src/app.rs
+index cf99c42..9c30b6e 100644
+--- a/remote/android/src/app.rs
++++ b/remote/android/src/app.rs
+@@ -5,8 +5,8 @@ use jni::{
+     objects::{JObject, JString, JValue},
+     JNIEnv, JavaVM,
+ };
+-use rtc_remote_core::cache::PhoneCache;
+-use rtc_remote_core::presence::{dur, presence, schedule_label};
++use rtc_remote_core::cache::{merge_history, PhoneCache, MAX_HISTORY};
++use rtc_remote_core::presence::{dur, presence, schedule_label, sleep_entry};
+ use rtc_remote_core::{tailnet::TailNode, *};
+ use serde_json::{json, Value};
+ use std::{
+@@ -190,6 +190,8 @@ struct Mobile {
+     /// True while the numbers on screen came only from the saved copy.
+     from_saved: bool,
+     cache_dirty: bool,
++    /// Every sleep the laptop reported, kept on the phone (viewed in Settings).
++    history: Vec<Value>,
+     last_saved: Instant,
+     last_form: Value,
+     phrase: String,
+@@ -292,6 +294,7 @@ impl Mobile {
+             data_epoch: None,
+             from_saved: false,
+             cache_dirty: false,
++            history: vec![],
+             last_saved: Instant::now(),
+             last_form: json!(null),
+             phrase: String::new(),
+@@ -351,6 +354,9 @@ impl Mobile {
+             self.from_saved = true;
+         }
+         self.logs = c.logs;
++        self.history = c.history;
++        let incoming = self.state["history"].as_array().cloned().unwrap_or_default();
++        merge_history(&mut self.history, &incoming, MAX_HISTORY);
+     }
+     fn save_cache(&mut self) {
+         self.cache_dirty = false;
+@@ -364,6 +370,7 @@ impl Mobile {
+                 form: self.form_value(),
+                 state: self.state.clone(),
+                 logs: self.logs.clone(),
++                history: self.history.clone(),
+             }
+             .write(&path);
+         }
+@@ -374,6 +381,7 @@ impl Mobile {
+         }
+         self.state = json!({});
+         self.logs.clear();
++        self.history.clear();
+         self.data_epoch = None;
+         self.from_saved = false;
+         self.seen_resume = None;
+@@ -617,10 +625,21 @@ impl Mobile {
+                         let was_lost = self
+                             .last_ok
+                             .is_some_and(|t| t.elapsed() >= Duration::from_secs(15));
++                        let by_system = v["history"]
++                            .as_array()
++                            .and_then(|h| h.last())
++                            .is_some_and(|r| r["source"] == "system");
+                         if had_status {
+                             if new_resume.is_some_and(|n| self.seen_resume.is_none_or(|o| n > o)) {
+-                                self.banner =
+-                                    Some(("Laptop woke up and is back online".into(), Instant::now()));
++                                self.banner = Some((
++                                    if by_system {
++                                        "Laptop woke up and is back online. It was put to sleep from the system, not by RTC Sleeper."
++                                    } else {
++                                        "Laptop woke up and is back online"
++                                    }
++                                    .into(),
++                                    Instant::now(),
++                                ));
+                             } else if was_lost {
+                                 self.banner =
+                                     Some(("Laptop is back online".into(), Instant::now()));
+@@ -630,6 +649,8 @@ impl Mobile {
+                             self.seen_resume = new_resume;
+                         }
+                         self.state = v;
++                        let incoming = self.state["history"].as_array().cloned().unwrap_or_default();
++                        merge_history(&mut self.history, &incoming, MAX_HISTORY);
+                         self.data_epoch = Some(now());
+                         self.from_saved = false;
+                         self.cache_dirty = true;
+@@ -757,8 +778,26 @@ impl Mobile {
+             ui.label("No laptop paired.");
+         }
+         ui.separator();
++        ui.heading("Sleep history");
++        if self.history.is_empty() {
++            ui.label("No sleeps recorded yet. Entries appear after the laptop sleeps and the phone reconnects.");
++        }
++        for rec in self.history.iter().rev().take(50) {
++            let (slept, woke, by) = sleep_entry(rec);
++            egui::Frame::group(ui.style()).show(ui, |ui| {
++                ui.label(slept);
++                ui.label(woke);
++                ui.label(by);
++            });
++        }
++        ui.label(format!("{} entries kept on this phone (up to {MAX_HISTORY}).", self.history.len()));
++        if !self.history.is_empty() && ui.button("Clear sleep history").clicked() {
++            self.history.clear();
++            self.cache_dirty = true;
++        }
++        ui.separator();
+         ui.heading("Saved on this phone");
+-        ui.label("The schedule fields, the last laptop status and the logs are kept on this phone so they stay visible while the laptop sleeps. The laptop holds the real schedule. Tailscale only carries the connection and stores nothing.");
++        ui.label("The schedule fields, the last laptop status, the sleep history and the logs are kept on this phone so they stay visible while the laptop sleeps. The laptop holds the real schedule. Tailscale only carries the connection and stores nothing.");
+         if let Some(at) = self.data_epoch {
+             ui.label(format!("Laptop data saved {} ago.", dur(now().saturating_sub(at))));
+         }
+@@ -903,7 +942,7 @@ impl eframe::App for Mobile {
+                 if let Some((text,at))=&self.banner{if at.elapsed()<Duration::from_secs(30){ui.colored_label(egui::Color32::from_rgb(80,200,120),text);}}
+                 if self.from_saved&&!online{if let Some(at)=self.data_epoch{ui.label(format!("Showing saved data from {} ago.",dur(now().saturating_sub(at))));}}
+                 if heard{ui.label(format!("Schedule: {}",schedule_label(&status)));}
+-                if let Some(w)=self.state["last_resume"].as_u64(){let mut t=format!("Last woke up: {} ago",dur(now().saturating_sub(w)));if let Some(sl)=self.state["last_sleep_at"].as_u64().filter(|sl|*sl<=w){t+=&format!(" (slept for {})",dur(w-sl));}ui.label(t);}
++                if let Some(rec)=self.history.last(){let (a,b,c)=sleep_entry(rec);ui.label("Last sleep");ui.label(a);ui.label(b);ui.label(c);}else if let Some(w)=self.state["last_resume"].as_u64(){ui.label(format!("Last woke up: {} ago",dur(now().saturating_sub(w))));}
+                 if let Some(next)=self.state["next_sleep"].as_u64(){let seconds=next.saturating_sub(now());ui.label(format!("Will sleep in: {} h {} min {} s",seconds/3600,seconds/60%60,seconds%60));}
+                 if let Some(message)=self.state["message"].as_str().filter(|s|!s.is_empty()){ui.label(message);}
+                 if ui.add_enabled(!self.busy,egui::Button::new("Refresh status")).clicked(){self.command("status",json!({}));}
+diff --git a/remote/core/src/cache.rs b/remote/core/src/cache.rs
+index a3fb093..41f76e9 100644
+--- a/remote/core/src/cache.rs
++++ b/remote/core/src/cache.rs
+@@ -18,6 +18,32 @@ pub struct PhoneCache {
+     pub form: Value,
+     pub state: Value,
+     pub logs: String,
++    /// Sleep history kept on the phone, newer than what the laptop itself still remembers.
++    #[serde(default)]
++    pub history: Vec<Value>,
++}
++pub const MAX_HISTORY: usize = 200;
++/// Merges the laptop's recent sleep records into the phone's longer history, keyed by the time
++/// the sleep started. A record that gained its wake information replaces its earlier open form.
++pub fn merge_history(existing: &mut Vec<Value>, incoming: &[Value], cap: usize) {
++    for rec in incoming {
++        let Some(at) = rec["at"].as_u64() else {
++            continue;
++        };
++        match existing.iter().position(|r| r["at"].as_u64() == Some(at)) {
++            Some(i) => {
++                if !rec["woke_at"].is_null() || existing[i]["woke_at"].is_null() {
++                    existing[i] = rec.clone();
++                }
++            }
++            None => existing.push(rec.clone()),
++        }
++    }
++    existing.sort_by_key(|r| r["at"].as_u64().unwrap_or(0));
++    if existing.len() > cap {
++        let extra = existing.len() - cap;
++        existing.drain(..extra);
++    }
+ }
+ impl PhoneCache {
+     /// Keeps only the newest part of the logs so the file stays small.
+@@ -71,6 +97,7 @@ mod tests {
+             form: json!({"sh":11,"sm":30}),
+             state: json!({"status":"scheduled"}),
+             logs: "line".into(),
++            history: vec![json!({"at":5})],
+         };
+         c.write(&path).unwrap();
+         assert_eq!(PhoneCache::read(&path).unwrap(), Some(c));
+@@ -93,4 +120,20 @@ mod tests {
+         assert!(c.logs.len() <= MAX_LOG_BYTES);
+         assert!(c.logs.chars().all(|ch| ch == 'ع'));
+     }
++    #[test]
++    fn history_merge_updates_dedupes_and_caps() {
++        let mut h = vec![];
++        merge_history(&mut h, &[json!({"at":10,"woke_at":null}), json!({"at":20,"woke_at":null})], 3);
++        assert_eq!(h.len(), 2);
++        // The same sleep arrives again, now closed: replaces, does not duplicate.
++        merge_history(&mut h, &[json!({"at":10,"woke_at":15,"wake":"alarm"})], 3);
++        assert_eq!(h.len(), 2);
++        assert_eq!(h[0]["wake"], "alarm");
++        // An older open copy never overwrites a closed one.
++        merge_history(&mut h, &[json!({"at":10,"woke_at":null})], 3);
++        assert_eq!(h[0]["wake"], "alarm");
++        // Cap keeps the newest; records without a start time are ignored.
++        merge_history(&mut h, &[json!({"at":30}), json!({"at":40}), json!({"nope":1})], 3);
++        assert_eq!(h.iter().map(|r| r["at"].as_u64().unwrap()).collect::<Vec<_>>(), vec![20, 30, 40]);
++    }
+ }
+diff --git a/remote/core/src/presence.rs b/remote/core/src/presence.rs
+index d2258c4..84ffb8e 100644
+--- a/remote/core/src/presence.rs
++++ b/remote/core/src/presence.rs
+@@ -1,5 +1,5 @@
+ //! What the phone shows about the laptop. Pure functions so they are tested on any host.
+-use serde_json::Value;
++use serde_json::{json, Value};
+ pub fn dur(secs: u64) -> String {
+     match secs {
+         0..=59 => format!("{secs} s"),
+@@ -19,6 +19,66 @@ pub fn schedule_label(status: &str) -> &str {
+         other => other,
+     }
+ }
++/// Who caused a sleep, in words. `by` is the actor stored with the schedule. The actor is
++/// declared by the caller (the GUI and phone say "user", agents are expected to say "agent"),
++/// so this is what the caller claimed, not something the laptop can prove.
++pub fn who(by: &Value) -> String {
++    let kind = by["kind"].as_str().unwrap_or("");
++    let name = by["name"].as_str().unwrap_or("").trim();
++    let model = by["model"].as_str().unwrap_or("").trim();
++    match kind {
++        "user" => {
++            if let Some(device) = name.strip_prefix("Android:") {
++                format!("the user, from the phone ({})", device.trim())
++            } else if by["source"] == "gui" {
++                "the user, from the laptop app".into()
++            } else {
++                "the user, from the command line".into()
++            }
++        }
++        "agent" => {
++            let parts: Vec<&str> = [name, model].into_iter().filter(|p| !p.is_empty()).collect();
++            if parts.is_empty() {
++                "an agent".into()
++            } else {
++                format!("an agent ({})", parts.join(", "))
++            }
++        }
++        _ => "an unknown source".into(),
++    }
++}
++/// The laptop speaking while it sleeps (or just before). First person, plain wording.
++pub fn sleep_live(rec: &Value) -> String {
++    let wake = rec["expected_wake_text"].as_str();
++    if rec["source"] == "system" {
++        match wake {
++            Some(w) => format!("A user or an agent put me to sleep from the system, outside RTC Sleeper. A wake alarm is set for {w}."),
++            None => "A user or an agent put me to sleep from the system, outside RTC Sleeper. I do not know when I will wake up.".into(),
++        }
++    } else {
++        let when = wake.map_or("at an unknown time".to_string(), |w| format!("at {w}"));
++        format!("I am sleeping now and will wake {when}. I was put to sleep by {}.", who(&rec["by"]))
++    }
++}
++/// One line per fact for the history list in Settings: (when it slept, how it ended, who).
++pub fn sleep_entry(rec: &Value) -> (String, String, String) {
++    let slept = format!("Slept: {}", rec["at_text"].as_str().unwrap_or("unknown time"));
++    let woke = match (rec["woke_text"].as_str(), rec["wake"].as_str()) {
++        (Some(t), Some("alarm")) => format!("Woke: {t} (wake alarm)"),
++        (Some(t), Some("failed")) => format!("Did not sleep (suspend failed or was cancelled), noticed {t}"),
++        (Some(t), _) => format!("Woke: {t} (woken manually or by another event)"),
++        _ => match rec["expected_wake_text"].as_str() {
++            Some(w) => format!("Still asleep or not yet confirmed. Expected wake: {w}"),
++            None => "Still asleep or not yet confirmed. Wake time unknown".into(),
++        },
++    };
++    let by = if rec["source"] == "system" {
++        "By: a user or an agent from the system, outside RTC Sleeper".to_string()
++    } else {
++        format!("By: {}", who(&rec["by"]))
++    };
++    (slept, woke, by)
++}
+ /// What the phone can honestly say about the laptop. While the laptop sleeps it cannot answer,
+ /// so "sleeping" is inferred from the last confirmed schedule: the sleep time has passed and
+ /// the connection stopped.
+@@ -37,16 +97,26 @@ pub fn presence(state: &Value, online: bool, heard: bool, now: u64) -> (String,
+     let slept = matches!(status, "scheduled" | "sleeping")
+         && state["next_sleep"].as_u64().is_some_and(|n| now + 5 >= n);
+     if slept {
++        // Prefer the sleep the laptop itself recorded and left open; otherwise describe the
++        // scheduled sleep that has just started.
++        let open = state["history"]
++            .as_array()
++            .and_then(|h| h.last())
++            .filter(|r| r["woke_at"].is_null() && r["source"] == "scheduler");
++        let rec = open.cloned().unwrap_or_else(|| {
++            json!({"source":"scheduler","by":state["actor"],
++                   "expected_wake":state["next_wake"],"expected_wake_text":state["next_wake_text"]})
++        });
+         return match state["next_wake"].as_u64() {
+             Some(w) if now < w => (
+                 "Laptop sleeping".into(),
+-                format!("It stopped answering at the scheduled sleep time. Expected to wake in {}.", dur(w - now)),
++                format!("{} That is in {}.", sleep_live(&rec), dur(w - now)),
+             ),
+             Some(w) => (
+                 "Laptop not reachable".into(),
+                 format!("It should have woken {} ago but is not answering. It may be off or without internet.", dur(now - w)),
+             ),
+-            None => ("Laptop sleeping".into(), "It stopped answering at the scheduled sleep time.".into()),
++            None => ("Laptop sleeping".into(), sleep_live(&rec)),
+         };
+     }
+     (
+@@ -83,7 +153,7 @@ mod tests {
+         // Silent after the sleep time and before the wake time: sleeping.
+         let (h, d) = presence(&s, false, true, 2000);
+         assert_eq!(h, "Laptop sleeping");
+-        assert!(d.contains("Expected to wake in 7 h 46 min"), "{d}");
++        assert!(d.contains("That is in 7 h 46 min"), "{d}");
+         // Silent past the wake time: it should be awake by now.
+         let (h, d) = presence(&s, false, true, 31000);
+         assert_eq!(h, "Laptop not reachable");
+@@ -92,4 +162,51 @@ mod tests {
+         let idle = json!({"status":"idle","next_sleep":null,"next_wake":null});
+         assert_eq!(presence(&idle, false, true, 99999).0, "Laptop not reachable");
+     }
++    #[test]
++    fn who_names_user_agent_and_phone() {
++        assert_eq!(who(&json!({"kind":"user","name":"User","source":"gui"})), "the user, from the laptop app");
++        assert_eq!(who(&json!({"kind":"user","name":"User","source":"cli"})), "the user, from the command line");
++        assert_eq!(who(&json!({"kind":"user","name":"Android: Pixel 8","source":"cli"})), "the user, from the phone (Pixel 8)");
++        assert_eq!(who(&json!({"kind":"agent","name":"Claude","model":"opus"})), "an agent (Claude, opus)");
++        assert_eq!(who(&json!({"kind":"agent","name":"","model":""})), "an agent");
++        assert_eq!(who(&json!(null)), "an unknown source");
++    }
++    #[test]
++    fn live_messages() {
++        let by_user = json!({"source":"scheduler","by":{"kind":"user","name":"User","source":"gui"},
++                             "expected_wake_text":"Sun 22 Nov, 7:00 AM"});
++        assert_eq!(
++            sleep_live(&by_user),
++            "I am sleeping now and will wake at Sun 22 Nov, 7:00 AM. I was put to sleep by the user, from the laptop app."
++        );
++        let sys = json!({"source":"system","by":null,"expected_wake_text":null});
++        assert_eq!(
++            sleep_live(&sys),
++            "A user or an agent put me to sleep from the system, outside RTC Sleeper. I do not know when I will wake up."
++        );
++        let sys_alarm = json!({"source":"system","expected_wake_text":"7:00 AM"});
++        assert!(sleep_live(&sys_alarm).contains("A wake alarm is set for 7:00 AM."));
++    }
++    #[test]
++    fn history_entries() {
++        let rec = json!({"at_text":"Sat 21 Nov, 11:00 PM","source":"scheduler",
++            "by":{"kind":"agent","name":"Bot","model":""},"woke_text":"Sun 22 Nov, 7:00 AM","wake":"alarm"});
++        let (a, b, c) = sleep_entry(&rec);
++        assert_eq!(a, "Slept: Sat 21 Nov, 11:00 PM");
++        assert_eq!(b, "Woke: Sun 22 Nov, 7:00 AM (wake alarm)");
++        assert_eq!(c, "By: an agent (Bot)");
++        let open = json!({"at_text":"x","source":"system","woke_text":null,"wake":null,"expected_wake_text":null});
++        let (_, b, c) = sleep_entry(&open);
++        assert!(b.contains("Wake time unknown"));
++        assert!(c.contains("outside RTC Sleeper"));
++    }
++    #[test]
++    fn sleeping_message_names_who_and_when() {
++        let s = json!({"status":"scheduled","next_sleep":1000,"next_wake":30000,
++            "next_wake_text":"Mon 23 Nov, 7:00 AM","actor":{"kind":"user","name":"Android: Pixel","source":"cli"}});
++        let (h, d) = presence(&s, false, true, 2000);
++        assert_eq!(h, "Laptop sleeping");
++        assert!(d.contains("will wake at Mon 23 Nov, 7:00 AM"), "{d}");
++        assert!(d.contains("the user, from the phone (Pixel)"), "{d}");
++    }
+ }
+diff --git a/src/engine.cpp b/src/engine.cpp
+index ee577ab..0a17ccb 100644
+--- a/src/engine.cpp
++++ b/src/engine.cpp
+@@ -1,5 +1,6 @@
+ #include "engine.h"
+ #include <QDir>
++#include <QLocale>
+ #include <QFile>
+ #include <QJsonArray>
+ #include <QJsonDocument>
+@@ -88,6 +89,46 @@ QJsonValue jsonAlarm(Alarm a) {
+ Alarm alarmValue(QJsonValue v) {
+     return v.isDouble() ? Alarm(v.toInteger()) : std::nullopt;
+ }
++// Wall-clock text in the laptop's own time zone, so the phone never has to guess a zone or DST.
++QString clockText(qint64 epoch) {
++    return QLocale::c().toString(QDateTime::fromSecsSinceEpoch(epoch), "ddd d MMM, h:mm AP");
++}
++QJsonValue clockValue(const QJsonValue &v) {
++    return v.isDouble() ? QJsonValue(clockText(v.toInteger())) : QJsonValue(QJsonValue::Null);
++}
++// One entry per sleep: when, who caused it, when it should end and how it really ended.
++QJsonObject sleepRecord(qint64 now, const QString &source, const QJsonValue &by,
++                        const QJsonValue &expectedWake) {
++    return {{"at", now},
++            {"at_text", clockText(now)},
++            {"source", source}, // "scheduler" (this program) or "system" (anything else)
++            {"by", by},         // actor of the schedule for "scheduler", null for "system"
++            {"expected_wake", expectedWake},
++            {"expected_wake_text", clockValue(expectedWake)},
++            {"woke_at", QJsonValue::Null},
++            {"woke_text", QJsonValue::Null},
++            {"wake", QJsonValue::Null}};
++}
++QJsonArray appendRecord(QJsonArray history, const QJsonObject &record) {
++    history.append(record);
++    while (history.size() > 20)
++        history.removeFirst();
++    return history;
++}
++// Closes the newest open record. `reason` overrides the alarm/manual guess (e.g. "failed").
++void closeRecord(QJsonArray &history, qint64 now, const QString &reason = QString()) {
++    if (history.isEmpty())
++        return;
++    auto r = history.at(history.size() - 1).toObject();
++    if (!r["woke_at"].isNull())
++        return;
++    auto expected = r["expected_wake"];
++    r["woke_at"] = now;
++    r["woke_text"] = clockText(now);
++    r["wake"] = !reason.isEmpty() ? reason
++                : (expected.isDouble() && qAbs(now - expected.toInteger()) <= 120 ? "alarm" : "manual");
++    history[history.size() - 1] = r;
++}
+ QJsonObject idleState() {
+     QJsonObject s{{"version", 2},
+                   {"status", "idle"},
+@@ -96,6 +137,7 @@ QJsonObject idleState() {
+     for (auto k : {"config", "next_sleep", "next_wake", "expected_alarm", "actual_alarm", "actor",
+                    "cycle", "last_resume", "last_sleep_at", "trigger", "scheduled_at"})
+         s[k] = QJsonValue::Null;
++    s["history"] = QJsonArray();
+     return s;
+ }
+ QString run(const QString &p, const QStringList &args, int timeout) {
+@@ -223,7 +265,9 @@ QJsonObject Engine::stateOrRecover() {
+         return idleState();
+     }
+ }
+-void Engine::save(QJsonObject s) {
++void Engine::save(QJsonObject &s) {
++    s["next_sleep_text"] = clockValue(s["next_sleep"]);
++    s["next_wake_text"] = clockValue(s["next_wake"]);
+     s["updated"] = host_.now();
+     QSaveFile f(root_ + "/state.json");
+     if (!f.open(QIODevice::WriteOnly))
+@@ -352,6 +396,7 @@ QJsonObject Engine::control(const QJsonObject &r, qint64 uid) {
+             fresh["actual_alarm"] = s["actual_alarm"];
+             fresh["last_resume"] = s["last_resume"];
+             fresh["last_sleep_at"] = s["last_sleep_at"];
++            fresh["history"] = s["history"];
+             save(fresh);
+             s = fresh;
+             event("schedule_removed", {{"actor", actor}});
+@@ -415,6 +460,9 @@ void Engine::tick() {
+             // queued, or the hook is missing). Do not stay locked in "sleeping" forever.
+             auto at = s["trigger"].toObject()["at"].toInteger();
+             if (host_.now() - at > 120) {
++                auto h = s["history"].toArray();
++                closeRecord(h, host_.now(), "failed");
++                s["history"] = h;
+                 finish(s, "sleep_watchdog");
+                 return;
+             }
+@@ -438,6 +486,8 @@ void Engine::tick() {
+                     fail("RTC changed immediately before suspend.");
+                 s["status"] = "sleeping";
+                 s["last_sleep_at"] = now;
++                s["history"] = appendRecord(s["history"].toArray(),
++                                            sleepRecord(now, "scheduler", s["actor"], s["next_wake"]));
+                 s["trigger"] = QJsonObject{
+                     {"created_by", s["actor"]}, {"executed_by", systemActor()}, {"at", now}};
+                 save(s);
+@@ -446,6 +496,9 @@ void Engine::tick() {
+                 try {
+                     host_.suspend();
+                 } catch (...) {
++                    auto h = s["history"].toArray();
++                    closeRecord(h, host_.now(), "failed");
++                    s["history"] = h;
+                     clearOwned(s);
+                     throw;
+                 }
+@@ -464,13 +517,36 @@ void Engine::tick() {
+ void Engine::sleeping() {
+     Lock lock(root_);
+     auto s = stateOrRecover();
+-    s["last_sleep_at"] = host_.now();
++    auto now = host_.now();
++    s["last_sleep_at"] = now;
++    if (s["status"] != "sleeping") {
++        // Suspend that did not come from this scheduler: lid, power button, desktop menu,
++        // systemctl or another tool. Who did it cannot be known; the wake time is known only if
++        // a wake alarm happens to be armed.
++        QJsonValue wake = QJsonValue::Null;
++        try {
++            auto alarm = host_.alarm();
++            if (alarm && *alarm > now)
++                wake = *alarm;
++        } catch (...) {
++        }
++        s["history"] = appendRecord(s["history"].toArray(), sleepRecord(now, "system", QJsonValue::Null, wake));
++        try {
++            event("system_sleep_observed", {{"result", "observed"}, {"expected_wake", wake}});
++        } catch (...) {
++        }
++    }
+     save(s);
+ }
+ void Engine::resumed() {
+     Lock lock(root_);
+     auto s = stateOrRecover();
+     auto status = s["status"].toString();
++    {
++        auto h = s["history"].toArray();
++        closeRecord(h, host_.now());
++        s["history"] = h;
++    }
+     // Only a resume that follows the scheduled sleep (or one this engine triggered) completes
+     // the cycle. A manual suspend before the sleep time must not cancel the schedule.
+     bool due = status == "sleeping" ||
+diff --git a/src/engine.h b/src/engine.h
+index 67dc2ff..ab33620 100644
+--- a/src/engine.h
++++ b/src/engine.h
+@@ -29,7 +29,7 @@ class Engine {
+     QString root_;
+     Host &host_;
+     QJsonObject stateOrRecover();
+-    void save(QJsonObject s);
++    void save(QJsonObject &s);
+     void clearOwned(QJsonObject &s);
+     void arm(QJsonObject &s, qint64 stamp, bool replace = false);
+     void finish(QJsonObject &s, const QString &reason);
+diff --git a/tests/test_engine.cpp b/tests/test_engine.cpp
+index b7e8e71..3bdae62 100644
+--- a/tests/test_engine.cpp
++++ b/tests/test_engine.cpp
+@@ -43,6 +43,11 @@ static QJsonObject request(QString op, QJsonObject payload = {}) {
+              QJsonObject{
+                  {"kind", "agent"}, {"name", "Test"}, {"source", "cli"}, {"model", "test-model"}}}};
+ }
++static QJsonObject userRequest(QString op, QJsonObject payload, QString name = "User") {
++    return {{"op", op},
++            {"payload", payload},
++            {"actor", QJsonObject{{"kind", "user"}, {"name", name}, {"source", "cli"}, {"model", ""}}}};
++}
+ static QJsonObject schedule(QJsonObject c = cfg(), bool replace = false) {
+     return request("schedule", {{"config", c}, {"replace_alarm", replace}});
+ }
+@@ -187,6 +192,88 @@ class Tests : public QObject {
+         QCOMPARE(e.state()["last_sleep_at"].toInteger(), h.clock - 50);
+         QCOMPARE(e.state()["last_resume"].toInteger(), h.clock);
+     }
++    void sleepRecordNamesTheUserWhoScheduledIt() {
++        QTemporaryDir dir;
++        FakeHost h;
++        Engine e(dir.path(), h);
++        auto s = e.control(userRequest("schedule", {{"config", cfg()}, {"replace_alarm", false}}, "Android: Pixel"), 1000);
++        QVERIFY(!s["next_wake_text"].toString().isEmpty());
++        h.clock = s["next_sleep"].toInteger();
++        e.tick();
++        auto rec = e.state()["history"].toArray().at(0).toObject();
++        QCOMPARE(rec["source"].toString(), "scheduler");
++        QCOMPARE(rec["by"].toObject()["kind"].toString(), "user");
++        QCOMPARE(rec["by"].toObject()["name"].toString(), "Android: Pixel");
++        QCOMPARE(rec["expected_wake"].toInteger(), s["next_wake"].toInteger());
++        QCOMPARE(rec["expected_wake_text"].toString(), s["next_wake_text"].toString());
++        QVERIFY(rec["woke_at"].isNull());
++        // The pre-suspend hook that follows must not add a second record for the same sleep.
++        e.sleeping();
++        QCOMPARE(e.state()["history"].toArray().size(), 1);
++        h.clock = s["next_wake"].toInteger() + 20;
++        e.resumed();
++        rec = e.state()["history"].toArray().at(0).toObject();
++        QCOMPARE(rec["wake"].toString(), "alarm");
++        QCOMPARE(rec["woke_at"].toInteger(), h.clock);
++    }
++    void sleepRecordNamesTheAgent() {
++        QTemporaryDir dir;
++        FakeHost h;
++        Engine e(dir.path(), h);
++        auto s = e.control(schedule(), 1000); // agent "Test" / model "test-model"
++        h.clock = s["next_sleep"].toInteger();
++        e.tick();
++        auto by = e.state()["history"].toArray().at(0).toObject()["by"].toObject();
++        QCOMPARE(by["kind"].toString(), "agent");
++        QCOMPARE(by["name"].toString(), "Test");
++        QCOMPARE(by["model"].toString(), "test-model");
++    }
++    void sleepFromTheSystemIsRecordedAsSuch() {
++        QTemporaryDir dir;
++        FakeHost h;
++        Engine e(dir.path(), h);
++        // No schedule and no alarm: a lid close or menu suspend. Nobody can say when it ends.
++        e.sleeping();
++        auto rec = e.state()["history"].toArray().at(0).toObject();
++        QCOMPARE(rec["source"].toString(), "system");
++        QVERIFY(rec["by"].isNull());
++        QVERIFY(rec["expected_wake"].isNull());
++        h.clock += 600;
++        e.resumed();
++        rec = e.state()["history"].toArray().at(0).toObject();
++        QCOMPARE(rec["wake"].toString(), "manual");
++        // With a wake alarm already armed the end of the sleep is known, whoever started it.
++        auto s = e.control(userRequest("schedule", {{"config", cfg()}, {"replace_alarm", false}}), 1000);
++        e.sleeping();
++        rec = e.state()["history"].toArray().at(1).toObject();
++        QCOMPARE(rec["source"].toString(), "system");
++        QCOMPARE(rec["expected_wake"].toInteger(), s["next_wake"].toInteger());
++    }
++    void historyIsCappedAndSurvivesCancel() {
++        QTemporaryDir dir;
++        FakeHost h;
++        Engine e(dir.path(), h);
++        for (int i = 0; i < 25; ++i) {
++            e.sleeping();
++            h.clock += 60;
++            e.resumed();
++        }
++        QCOMPARE(e.state()["history"].toArray().size(), 20);
++        e.control(schedule(), 1000);
++        e.control(request("cancel"), 1000);
++        QCOMPARE(e.state()["history"].toArray().size(), 20);
++    }
++    void failedSuspendClosesTheRecord() {
++        QTemporaryDir dir;
++        FakeHost h;
++        Engine e(dir.path(), h);
++        auto s = e.control(schedule(), 1000);
++        h.clock = s["next_sleep"].toInteger();
++        e.tick();
++        h.clock += 200; // resume hook never ran
++        e.tick();
++        QCOMPARE(e.state()["history"].toArray().at(0).toObject()["wake"].toString(), "failed");
++    }
+     void manualSuspendBeforeDeadlineKeepsSchedule() {
+         QTemporaryDir dir;
+         FakeHost h;
+-- 
+2.43.0
+
