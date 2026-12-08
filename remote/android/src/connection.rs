@@ -22,6 +22,9 @@ const LAN_CONNECT_BUDGET: Duration = Duration::from_millis(280);
 const CACHED_LAN_BUDGET: Duration = Duration::from_millis(120);
 const LAN_REDISCOVERY: Duration = Duration::from_secs(15);
 pub(super) const RPC_TIMEOUT: Duration = Duration::from_secs(12);
+// Pairing creates the phone's network identity and dials it for the first time, which
+// is slow on an emulator without KVM. A short timeout here just hides the reason.
+pub(super) const PAIR_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Route {

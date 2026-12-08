@@ -25,3 +25,15 @@ is reached through its Tailcat address, which is carried only inside the pairing
 5. Laptop: `rtc-sleeper-remote simulate-sleep --wake-in 60`. The phone shows the laptop
    sleeping with the wake time, then awake when it passes. Nothing suspends.
 See `DRY-RUN.md`.
+
+## If pairing fails
+
+The pairing screen prints the reason under **Pair Laptop** instead of failing silently, and the
+same line goes to logcat (`adb logcat | grep "request failed"`).
+
+* The phone's identity file is published with a rename, not a hard link: Android denies `link()`
+  on app data files, so the earlier build could never save the identity and the dial never began.
+* A pair attempt waits up to 45 s. An emulator without KVM is slow at the first Tailcat dial, and
+  a short timeout only hid the reason.
+* A pairing link expires about 15 minutes after `rtc-sleeper-remote pair`. Take a fresh one for
+  every attempt.

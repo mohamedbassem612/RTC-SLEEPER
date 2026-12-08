@@ -25,7 +25,7 @@ use std::{
 
 #[path = "connection.rs"]
 mod connection;
-use connection::{is_demo_address, Connector, Route, RPC_TIMEOUT};
+use connection::{is_demo_address, Connector, Route, PAIR_TIMEOUT, RPC_TIMEOUT};
 
 static INPUT: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 static ACTIVITY: OnceLock<Mutex<Option<AndroidApp>>> = OnceLock::new();
@@ -603,6 +603,8 @@ impl Mobile {
         if self.busy {
             return;
         }
+        self.error.clear();
+        self.error_from_poll = false;
         let ticket = match PairTicket::parse(&self.phrase, cfg!(debug_assertions)) {
             Ok(t) => t,
             Err(e) => {
@@ -630,7 +632,7 @@ impl Mobile {
         self.busy = true;
         std::thread::spawn(move || {
             let result = connector
-                .call(&temp, &r, demo, RPC_TIMEOUT, &tx)
+                .call(&temp, &r, demo, PAIR_TIMEOUT, &tx)
                 .and_then(|(v, _)| {
                     let session: Session = serde_json::from_value(v)?;
                     anyhow::ensure!(
@@ -641,7 +643,9 @@ impl Mobile {
                 });
             let _ = tx.send(match result {
                 Ok(session) => Message::Paired(session),
-                Err(e) => Message::Error(e.to_string(), transient(&e), false),
+                // Pairing happens once per tap, so show what actually failed instead of the
+                // generic "laptop timed out" text used while polling a paired laptop.
+                Err(e) => Message::Error(format!("{e:#}"), false, false),
             });
         });
     }
@@ -816,6 +820,9 @@ impl Mobile {
         if background && is_transient {
             // Keep the last verified state during brief failures; automatic polling continues.
             return;
+        }
+        if !is_transient {
+            log::warn!("request failed: {error}");
         }
         self.error = if is_transient {
             if sleeping_until(&self.state, false, now()).is_some() {

@@ -87,22 +87,14 @@ fn save_identity(path: &Path, identity: &Identity) -> Result<()> {
     }
     drop(file);
 
-    // A hard link publishes the complete file without replacing another process's identity.
-    let published = match fs::hard_link(&temp, path) {
-        Ok(()) => true,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
-        Err(error) => {
-            let _ = fs::remove_file(&temp);
-            return Err(error).context("Cannot publish Tailcat identity");
-        }
-    };
-    let _ = fs::remove_file(&temp);
-
-    if published {
-        Ok(())
-    } else {
-        Ok(())
+    // Rename publishes the complete file in one step. A hard link would too, but
+    // Android denies link() on app data files, so the identity could never be saved
+    // there. identity_for reads back whichever identity is on disk after this.
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(error).context("Cannot publish Tailcat identity");
     }
+    Ok(())
 }
 
 fn identity_for(path: &Path, lib: &LoadedLibrary) -> Result<Identity> {
@@ -419,5 +411,43 @@ impl Write for Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         let _ = self.lib.close(self.handle);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity(public_key: &str) -> Identity {
+        Identity {
+            private_key: "private".into(),
+            public_key: public_key.into(),
+            preshared_key: "preshared".into(),
+        }
+    }
+
+    // The phone keeps its identity inside its own app data directory, where Android
+    // forbids hard links. Saving has to work there and leave exactly one file behind.
+    #[test]
+    fn saves_and_reloads_the_identity_without_hard_links() {
+        let root = std::env::temp_dir().join(format!("rtc-tailcat-identity-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = private_dir(&root).unwrap();
+        let path = dir.join(CLIENT_KEY_FILE);
+
+        save_identity(&path, &identity("first")).unwrap();
+        assert_eq!(read_identity(&path).unwrap().public_key, "first");
+
+        // A later save replaces the file in place instead of leaving a second copy.
+        save_identity(&path, &identity("second")).unwrap();
+        assert_eq!(read_identity(&path).unwrap().public_key, "second");
+
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![CLIENT_KEY_FILE.to_string()]);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

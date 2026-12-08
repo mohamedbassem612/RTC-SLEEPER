@@ -742,6 +742,9 @@ impl Mobile {
         if !self.phrase.is_empty() && !self.busy && button(ui, "Pair Laptop", true) {
             self.pair();
         }
+        if !self.error.is_empty() {
+            ui.colored_label(RED, &self.error);
+        }
         ui.small("After pairing, approve this phone on the laptop. If the code is invalid or expired, generate a new one there.");
     }
 
