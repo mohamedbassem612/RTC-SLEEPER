@@ -893,26 +893,26 @@ void Window::remoteDialog() {
     auto *status = label("", "muted");
     status->setWordWrap(true);
     l->addWidget(status);
-    auto *generate = button(text("Show QR / pairing phrase", "عرض QR / عبارة الاقتران"), "primary");
+    auto *generate = button(text("Show QR link", "عرض رابط QR"), "primary");
     l->addWidget(generate);
     auto *qr = new QLabel;
     qr->setAlignment(Qt::AlignCenter);
     l->addWidget(qr);
-    auto *phrase = new QTextEdit;
-    phrase->setReadOnly(true);
-    phrase->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-    phrase->setMinimumHeight(140);
-    phrase->setMaximumHeight(170);
-    l->addWidget(phrase);
-    auto *copy = button(text("Copy phrase", "نسخ العبارة"));
+    auto *linkBox = new QTextEdit;
+    linkBox->setReadOnly(true);
+    linkBox->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    linkBox->setMinimumHeight(140);
+    linkBox->setMaximumHeight(170);
+    l->addWidget(linkBox);
+    auto *copy = button(text("Copy link", "نسخ الرابط"));
     copy->setEnabled(false);
     l->addWidget(copy);
     auto *codeInfo = label("", "muted");
     codeInfo->setWordWrap(true);
     l->addWidget(codeInfo);
     auto *instructions =
-        label(text("Scan this QR or enter the phrase on the phone. The code is valid for 15 minutes and pairs one phone only. Each new phone needs Allow selected below before controlling this laptop.",
-                   "امسح QR أو أدخل العبارة على الهاتف. الكود صالح 15 دقيقة ويقترن به هاتف واحد فقط. لازم تسمح لكل هاتف جديد من القائمة بالأسفل."),
+        label(text("Scan this QR, or paste the link on the phone under Alternative Methods > Enter QR Link. The code is valid for 15 minutes and pairs one phone only. Each new phone needs Allow selected below before controlling this laptop.",
+                   "امسح QR أو الصق الرابط على الهاتف من الطرق البديلة > إدخال رابط QR. الكود صالح 15 دقيقة ويقترن به هاتف واحد فقط. لازم تسمح لكل هاتف جديد من القائمة بالأسفل."),
               "muted");
     instructions->setWordWrap(true);
     l->addWidget(instructions);
@@ -943,7 +943,7 @@ void Window::remoteDialog() {
     l->addLayout(permissions);
     auto *revoke = button(text("Revoke all paired phones", "إلغاء صلاحية كل الهواتف"));
     l->addWidget(revoke);
-    QString currentPhrase;
+    QString currentLink;
     qint64 codeExpires = 0;
     bool inRequest = false;
     auto request = [&](const QString &op, const QString &id = QString()) {
@@ -999,8 +999,8 @@ void Window::remoteDialog() {
     connect(remove, &QPushButton::clicked, &d, [&] {changeAccess("remove");});
     auto clearCode = [&] {
         qr->clear();
-        phrase->clear();
-        currentPhrase.clear();
+        linkBox->clear();
+        currentLink.clear();
         codeExpires = 0;
         codeInfo->clear();
         copy->setEnabled(false);
@@ -1011,21 +1011,8 @@ void Window::remoteDialog() {
             QPixmap image;
             image.loadFromData(QByteArray::fromBase64(ticket["qr_png"].toString().toUtf8()), "PNG");
             qr->setPixmap(image.scaled(220, 220, Qt::KeepAspectRatio, Qt::FastTransformation));
-            currentPhrase = ticket["phrase"].toString();
-            // Numbered, four per line. The first words are the same for every code from this
-            // laptop (they encode the format and its network address); the rest are random.
-            QStringList lines, row;
-            int n = 0;
-            for (const auto &w : currentPhrase.split(' ', Qt::SkipEmptyParts)) {
-                row << QString("%1. %2").arg(++n, 2).arg(w, -9);
-                if (row.size() == 4) {
-                    lines << row.join("  ");
-                    row.clear();
-                }
-            }
-            if (!row.isEmpty())
-                lines << row.join("  ");
-            phrase->setPlainText(lines.join('\n'));
+            currentLink = ticket["uri"].toString();
+            linkBox->setPlainText(currentLink);
             codeExpires = ticket["expires"].toInteger();
             copy->setEnabled(true);
             codeInfo->setText(
@@ -1039,12 +1026,12 @@ void Window::remoteDialog() {
         }
     };
     connect(copy, &QPushButton::clicked, &d, [&] {
-        if (currentPhrase.isEmpty())
+        if (currentLink.isEmpty())
             return;
-        auto copied = currentPhrase;
+        auto copied = currentLink;
         QGuiApplication::clipboard()->setText(copied);
         copy->setText(text("Copied (clears in 60 s)", "تم النسخ (يُمسح بعد 60 ثانية)"));
-        QTimer::singleShot(2500, &d, [&] { copy->setText(text("Copy phrase", "نسخ العبارة")); });
+        QTimer::singleShot(2500, &d, [&] { copy->setText(text("Copy link", "نسخ الرابط")); });
         // The code is a credential: do not leave it on the clipboard.
         QTimer::singleShot(60000, qApp, [copied] {
             auto *clipboard = QGuiApplication::clipboard();
@@ -1076,8 +1063,8 @@ void Window::remoteDialog() {
         update();
         if (codeExpires && QDateTime::currentSecsSinceEpoch() >= codeExpires) {
             clearCode();
-            codeInfo->setText(text("The pairing code expired. Press Show QR / pairing phrase for a new one.",
-                                   "انتهى الكود. اضغط عرض QR / عبارة الاقتران للحصول على كود جديد."));
+            codeInfo->setText(text("The pairing code expired. Press Show QR link for a new one.",
+                                   "انتهى الكود. اضغط عرض رابط QR للحصول على كود جديد."));
         }
     });
     refreshDevices.start(5000);
