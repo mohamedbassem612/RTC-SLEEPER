@@ -687,9 +687,9 @@ fn main() -> Result<()> {
                                             let _ = node.disconnect_client(&key)?;
                                         }
                                     } else if op == "allow" {
-                                        node.as_ref()
-                                            .context("Tailcat is unavailable in mock mode")?
-                                            .allow_client(&key)?;
+                                        if let Some(node) = &node {
+                                            node.allow_client(&key)?;
+                                        }
                                     }
                                 }
 
@@ -716,10 +716,12 @@ fn main() -> Result<()> {
                                 Ok(json!({"revoked":true}))
                             }
                             "pair" | "regenerate" => {
-                                let address = node
-                                    .as_ref()
-                                    .context("Mock mode does not use Tailcat")?
-                                    .address()?;
+                                // Mock mode serves on loopback, so its ticket carries that
+                                // address. Every other mode uses the Tailcat node's address.
+                                let address = match &node {
+                                    Some(node) => node.address()?,
+                                    None => "127.0.0.1".to_string(),
+                                };
 
                                 let mut s = lock(&server);
                                 let before = serde_json::to_vec(&s.store)?;

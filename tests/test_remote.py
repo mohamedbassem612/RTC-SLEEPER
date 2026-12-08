@@ -40,7 +40,7 @@ class RemoteIntegration(unittest.TestCase):
                 ticket = local('pair')
                 self.assertEqual(len(ticket['phrase'].split()), 24)
                 self.assertTrue(ticket['uri'].startswith('rtcsleeper://pair/'))
-                pair = {'op':'pair','code':ticket['phrase'],'device':'Integration test Android'}
+                pair = {'op':'pair','code':ticket['uri'],'device':'Integration test Android'}
                 address = ('127.0.0.1', port)
                 paired = exchange(socket.AF_INET,address,pair)
                 self.assertTrue(paired['ok'])

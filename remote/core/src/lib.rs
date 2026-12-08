@@ -270,14 +270,24 @@ pub fn authorize(
         );
         let op = r["op"].as_str().context("Missing operation")?;
         if op == "pair" {
-            let peer_key = peer_key
-                .filter(|key| !key.is_empty())
-                .context("Missing authenticated Tailcat peer identity")?;
-
             let supplied = PairTicket::parse(
                 r["code"].as_str().context("Missing pairing code")?,
                 self.allow_demo,
             )?;
+
+            // A real server only pairs the Tailcat identity it authenticated. Mock mode
+            // (serve --mock) has no Tailcat transport, so the pairing records a fixed
+            // identity instead; every other mode still requires the real peer key.
+            let peer_key = match peer_key.filter(|key| !key.is_empty()) {
+                Some(key) => key.to_owned(),
+                None => {
+                    ensure!(
+                        self.allow_demo,
+                        "Missing authenticated Tailcat peer identity"
+                    );
+                    format!("mock-{}", supplied.secret)
+                }
+            };
 
             let ticket = self
                 .store
@@ -357,12 +367,12 @@ pub fn authorize(
                 device: device.into(),
                 address: ticket.address,
                 port: ticket.port,
-                peer_key: peer_key.into(),
+                peer_key: peer_key.clone(),
             };
 
             self.store
                 .peer_keys
-                .insert(session.token.clone(), peer_key.into());
+                .insert(session.token.clone(), peer_key);
 
             self.store.blocked.push(device_id(&session));
             self.store.sessions.push(session.clone());
@@ -605,6 +615,24 @@ mod tests {
         assert!(s.handle(&pair_request(&s, "Phone"), Some(TEST_KEY)).is_err());
         assert!(s.store.sessions.is_empty());
     }
+    #[test]
+    fn pairing_requires_the_tailcat_peer_key_except_in_mock_mode() {
+        let mut s = server();
+        assert!(s.handle(&pair_request(&s, "Phone"), None).is_err());
+        assert!(s.handle(&pair_request(&s, "Phone"), Some("")).is_err());
+        assert!(s.store.sessions.is_empty());
+
+        // serve --mock has no Tailcat transport, so it pairs and records a fixed identity.
+        s.allow_demo = true;
+        let v = s.handle(&pair_request(&s, "Phone"), None).unwrap();
+        let token = v["token"].as_str().unwrap().to_string();
+        // The peer key stays out of the reply; it is kept in the store only.
+        assert!(v.get("peer_key").is_none());
+        let stored = s.store.sessions.iter().find(|x| x.token == token).unwrap();
+        assert!(stored.peer_key.starts_with("mock-"));
+        assert_eq!(s.store.peer_keys.get(&token), Some(&stored.peer_key));
+    }
+
     #[test]
     fn pending_devices_capped_and_deduplicated() {
         let mut s = server();
