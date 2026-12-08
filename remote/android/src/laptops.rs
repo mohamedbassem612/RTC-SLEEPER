@@ -1,13 +1,13 @@
 use rtc_remote_core::{device_id, Session};
 
 pub(crate) fn same_laptop(a: &Session, b: &Session) -> bool {
-    a.ip == b.ip && a.port == b.port
+    a.address == b.address && a.port == b.port
 }
 
 pub(crate) fn cache_filename(session: &Session) -> String {
     format!(
         "phone-cache-{}-{}-{}.json",
-        session.ip,
+        session.address,
         session.port,
         device_id(session)
     )
@@ -30,10 +30,11 @@ mod tests {
 
     fn laptop(port: u16, token: &str) -> Session {
         Session {
-            ip: "100.64.1.2".parse().unwrap(),
+            address: "100.64.1.2".into(),
             port,
             device: "Android".into(),
             token: token.into(),
+            peer_key: String::new(),
         }
     }
 

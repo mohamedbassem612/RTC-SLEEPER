@@ -1,0 +1,264 @@
+From 4264182461d820d1cbcd2516446858c7dcda6be5 Mon Sep 17 00:00:00 2001
+From: Mohamed <muhammedbassem612@gmail.com>
+Date: Tue, 8 Dec 2026 18:46:26 +0200
+Subject: [PATCH] libtailcat: add peer-key, remove-client and disconnect-client
+ to the C API
+
+---
+ cmd/libtailcat/libtailcat.def |  3 ++
+ cmd/libtailcat/main.go        | 31 ++++++++++++++++++
+ cmd/libtailcat/tailcat.h      | 38 ++++++++++++++++++++++
+ internal/capi/api.go          | 59 ++++++++++++++++++++++++++++++-----
+ internal/capi/api_test.go     |  2 +-
+ 5 files changed, 124 insertions(+), 9 deletions(-)
+
+diff --git a/cmd/libtailcat/libtailcat.def b/cmd/libtailcat/libtailcat.def
+index 33b252f8d..4a006298d 100644
+--- a/cmd/libtailcat/libtailcat.def
++++ b/cmd/libtailcat/libtailcat.def
+@@ -20,6 +20,7 @@ tc_client_new
+ tc_client_ping
+ tc_close
+ tc_conn_close_write
++tc_conn_peer_key
+ tc_conn_read
+ tc_conn_readable
+ tc_conn_write
+@@ -29,8 +30,10 @@ tc_info
+ tc_key_generate
+ tc_listener_accept
+ tc_server_allow_client
++tc_server_disconnect_client
+ tc_server_listen
+ tc_server_new
++tc_server_remove_client
+ tc_server_start
+ tc_token_cancel
+ tc_token_new
+diff --git a/cmd/libtailcat/main.go b/cmd/libtailcat/main.go
+index 210309411..3e36f2c0b 100644
+--- a/cmd/libtailcat/main.go
++++ b/cmd/libtailcat/main.go
+@@ -232,6 +232,37 @@ func tc_server_allow_client(id C.tc_handle, token C.tc_token, pub *C.char, err *
+ 	return guard(err, func() error { return capi.AllowClient(capi.Handle(id), capi.Handle(token), C.GoString(pub)) })
+ }
+ 
++//export tc_conn_peer_key
++func tc_conn_peer_key(id C.tc_handle, token C.tc_token, out, err **C.char) C.int32_t {
++	return guard(err, func() error {
++		return text(out, func() (string, error) {
++			return capi.ConnPeerKey(capi.Handle(id), capi.Handle(token))
++		})
++	})
++}
++
++//export tc_server_remove_client
++func tc_server_remove_client(id C.tc_handle, token C.tc_token, pub *C.char, err **C.char) C.int32_t {
++	return guard(err, func() error {
++		return capi.RemoveClient(capi.Handle(id), capi.Handle(token), C.GoString(pub))
++	})
++}
++
++//export tc_server_disconnect_client
++func tc_server_disconnect_client(id C.tc_handle, token C.tc_token, pub *C.char, out *C.int32_t, err **C.char) C.int32_t {
++	return guard(err, func() error {
++		if out == nil {
++			return capi.ErrArgument
++		}
++		*out = 0
++		disconnected, err := capi.DisconnectClient(capi.Handle(id), capi.Handle(token), C.GoString(pub))
++		if err == nil && disconnected {
++			*out = 1
++		}
++		return err
++	})
++}
++
+ //export tc_drain
+ func tc_drain(id C.tc_handle, token C.tc_token, err **C.char) C.int32_t {
+ 	return guard(err, func() error { return capi.Drain(capi.Handle(id), capi.Handle(token)) })
+diff --git a/cmd/libtailcat/tailcat.h b/cmd/libtailcat/tailcat.h
+index 296a29d4c..73ed7e3d0 100644
+--- a/cmd/libtailcat/tailcat.h
++++ b/cmd/libtailcat/tailcat.h
+@@ -352,6 +352,44 @@ int32_t tc_client_disco_ping(tc_handle client, tc_token cancellation_token,
+ int32_t tc_server_allow_client(tc_handle server, tc_token cancellation_token,
+     char *public_key, char **error);
+ 
++/**
++ * Return the authenticated peer's public node key as an allocated text string.
++ *
++ * Only accepted server-side connections have an authenticated peer identity.
++ * Client-side connections return TC_INVALID_ARGUMENT.
++ *
++ * The identity comes from Tailcat's authenticated tunnel peer, not application
++ * data supplied by the remote client. Release *out with tc_free.
++ */
++int32_t tc_conn_peer_key(tc_handle connection, tc_token cancellation_token,
++    char **out, char **error);
++/**
++ * Remove a text-encoded public node key from the server's allowlist.
++ *
++ * The server remains restricted after removal, including when the last
++ * allowed key is removed. An empty restricted allowlist denies all clients.
++ *
++ * Does not disconnect an already connected client; use
++ * tc_server_disconnect_client for that. The token bounds waiting for
++ * server configuration access.
++ */
++int32_t tc_server_remove_client(tc_handle server, tc_token cancellation_token,
++    char *public_key, char **error);
++/**
++ * Disconnect the currently connected client identified by its public node key.
++ *
++ * *out is initialized to 0 and set to 1 if a connected client was disconnected.
++ * Returns TC_OK with *out == 0 if the client was not connected.
++ *
++ * This does not remove the key from the allowlist, so the client may reconnect.
++ * For revocation, call tc_server_remove_client first. Disconnecting does not
++ * reset the client's existing TCP connections; they stall until they time out.
++ *
++ * The token bounds waiting for server access.
++ */
++int32_t tc_server_disconnect_client(tc_handle server,
++    tc_token cancellation_token, char *public_key, int32_t *out, char **error);
++
+ /**
+  * Wait for a client's/server's TCP stack to finish shutdown traffic.
+  *
+diff --git a/internal/capi/api.go b/internal/capi/api.go
+index e14a8831a..83b235c1b 100644
+--- a/internal/capi/api.go
++++ b/internal/capi/api.go
+@@ -70,11 +70,13 @@ func (s *server) allow(k key.NodePublic) {
+ 
+ type listener struct {
+ 	ln      tailcat.ContextListener
++	server  *server
+ 	network int
+ }
+ 
+ type connection struct {
+-	conn net.Conn
++	conn    net.Conn
++	peerKey key.NodePublic
+ 
+ 	// localAddr and remoteAddr are recorded when the connection is
+ 	// published. A netstack TCP connection reports a nil RemoteAddr once
+@@ -124,8 +126,8 @@ func (c *connection) release() {
+ 	}
+ }
+ 
+-func newConnection(conn net.Conn, network int) *connection {
+-	c := &connection{conn: conn, readGate: newGate(), writeGate: newGate(), network: network,
++func newConnection(conn net.Conn, network int, peerKey key.NodePublic) *connection {
++	c := &connection{conn: conn, peerKey: peerKey, readGate: newGate(), writeGate: newGate(), network: network,
+ 		stopped: make(chan struct{}), pumpDone: make(chan struct{})}
+ 	if la := conn.LocalAddr(); la != nil {
+ 		c.localAddr = la.String()
+@@ -270,12 +272,12 @@ func NewServer(config string) (Handle, error) {
+ 	return register(srv, 0)
+ }
+ 
+-func publishConnection(ctx context.Context, parent Handle, conn net.Conn, network int) (Handle, error) {
++func publishConnection(ctx context.Context, parent Handle, conn net.Conn, network int, peerKey key.NodePublic) (Handle, error) {
+ 	if err := ctx.Err(); err != nil {
+ 		conn.Close()
+ 		return 0, err
+ 	}
+-	c := newConnection(conn, network)
++	c := newConnection(conn, network, peerKey)
+ 	h, err := register(c, parent)
+ 	if err != nil {
+ 		c.close()
+@@ -300,7 +302,7 @@ func Dial(id, token Handle, port uint16, network int) (result Handle, err error)
+ 			return err
+ 		}
+ 		c.ready.Store(true)
+-		result, err = publishConnection(ctx, e.id, conn, network)
++		result, err = publishConnection(ctx, e.id, conn, network, key.NodePublic{})
+ 		return err
+ 	})
+ 	return
+@@ -352,7 +354,7 @@ func Listen(id, token Handle, port uint16, network int) (result Handle, err erro
+ 			ln.Close()
+ 			return err
+ 		}
+-		result, err = register(&listener{ln: ln.(tailcat.ContextListener), network: network}, e.id)
++		result, err = register(&listener{ln: ln.(tailcat.ContextListener), server: s, network: network}, e.id)
+ 		if err != nil {
+ 			ln.Close()
+ 		}
+@@ -367,7 +369,8 @@ func Accept(id, token Handle) (result Handle, err error) {
+ 		if err != nil {
+ 			return err
+ 		}
+-		result, err = publishConnection(ctx, e.parent, conn, l.network)
++		peerKey, _ := l.server.server.PeerKey(conn.RemoteAddr())
++		result, err = publishConnection(ctx, e.parent, conn, l.network, peerKey)
+ 		return err
+ 	})
+ 	return
+@@ -550,6 +553,46 @@ func AllowClient(id, token Handle, text string) error {
+ 	})
+ }
+ 
++// ConnPeerKey returns the authenticated peer's public node key in text form.
++// It reports ErrArgument if the connection has no authenticated peer identity.
++func ConnPeerKey(id, token Handle) (out string, err error) {
++	err = use[*connection](id, token, func(ctx context.Context, e *entry, c *connection) error {
++		if c.peerKey.IsZero() {
++			return ErrArgument
++		}
++		out = c.peerKey.String()
++		return nil
++	})
++	return
++}
++
++// RemoveClient removes k from the server's allowlist, if present.
++// The server remains restricted even when the last allowed key is removed.
++func RemoveClient(id, token Handle, text string) error {
++	var pub key.NodePublic
++	if err := pub.UnmarshalText([]byte(text)); err != nil || pub.IsZero() {
++		return ErrArgument
++	}
++	return use[*server](id, token, func(ctx context.Context, e *entry, s *server) error {
++		s.allowed.Remove(pub)
++		return nil
++	})
++}
++
++// DisconnectClient drops the connected client with the given public node key,
++// if any, and reports whether it was connected.
++func DisconnectClient(id, token Handle, text string) (out bool, err error) {
++	var pub key.NodePublic
++	if err := pub.UnmarshalText([]byte(text)); err != nil || pub.IsZero() {
++		return false, ErrArgument
++	}
++	err = use[*server](id, token, func(ctx context.Context, e *entry, s *server) error {
++		out = s.server.DisconnectClient(pub)
++		return nil
++	})
++	return
++}
++
+ func Drain(id, token Handle) error {
+ 	return use[any](id, token, func(ctx context.Context, e *entry, v any) error {
+ 		switch v := v.(type) {
+diff --git a/internal/capi/api_test.go b/internal/capi/api_test.go
+index 74d4e9354..05d2f24c7 100644
+--- a/internal/capi/api_test.go
++++ b/internal/capi/api_test.go
+@@ -28,7 +28,7 @@ func testToken(t *testing.T, timeout time.Duration) Handle {
+ func testPipe(t *testing.T) (Handle, net.Conn) {
+ 	t.Helper()
+ 	a, b := net.Pipe()
+-	h, err := register(newConnection(a, TCP), 0)
++	h, err := register(newConnection(a, TCP, key.NodePublic{}), 0)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-- 
+2.34.1
+

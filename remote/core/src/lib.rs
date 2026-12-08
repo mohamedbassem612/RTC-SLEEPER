@@ -1,6 +1,8 @@
 pub mod cache;
 pub mod lan;
 pub mod presence;
+pub mod tailcat;
+pub mod tailcat_ffi;
 pub mod tailnet;
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -11,7 +13,6 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     io::{BufRead, BufReader, Read, Write},
-    net::Ipv4Addr,
     time::{SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
@@ -35,121 +36,178 @@ pub fn random_hex(bytes: usize) -> String {
 pub fn same(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).into()
 }
-pub fn tail_ip(ip: Ipv4Addr) -> bool {
-    let a = ip.octets();
-    a[0] == 100 && (64..=127).contains(&a[1])
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PairTicket {
-    pub ip: Ipv4Addr,
+    pub address: String,
     pub port: u16,
     pub secret: String,
     pub expires: u64,
 }
+
 impl PairTicket {
-    pub fn new(ip: Ipv4Addr, port: u16) -> Self {
+    pub fn new(address: String, port: u16) -> Self {
         Self {
-            ip,
+            address,
             port,
             secret: random_hex(16),
             expires: now() + PAIR_TTL,
         }
     }
+
+    /// The phrase deliberately contains no Tailcat address. A QR code is
+    /// required to enroll a phone; the words are retained for the Qt UI only.
     fn bytes(&self) -> Result<Vec<u8>> {
         let mut b = vec![1];
-        b.extend(self.ip.octets());
         b.extend(self.port.to_be_bytes());
+
         let secret = hex::decode(&self.secret)?;
         ensure!(secret.len() == 16, "Invalid pairing secret");
         b.extend(secret);
+
         b.extend(self.expires.to_be_bytes());
+
+        // Four reserved zero bytes keep the phrase at its existing 24 words.
+        b.extend([0u8; 4]);
+
+        let digest = Sha256::digest(&b);
+        b.extend(&digest[..2]);
+        ensure!(b.len() == 33, "Invalid pairing code layout");
+        Ok(b)
+    }
+
+    fn qr_bytes(&self) -> Result<Vec<u8>> {
+        ensure!(!self.address.is_empty(), "Missing Tailcat address");
+        ensure!(self.address.len() <= u16::MAX as usize, "Tailcat address is too long");
+
+        let mut b = vec![2];
+        b.extend((self.address.len() as u16).to_be_bytes());
+        b.extend(self.address.as_bytes());
+        b.extend(self.port.to_be_bytes());
+
+        let secret = hex::decode(&self.secret)?;
+        ensure!(secret.len() == 16, "Invalid pairing secret");
+        b.extend(secret);
+
+        b.extend(self.expires.to_be_bytes());
+
         let digest = Sha256::digest(&b);
         b.extend(&digest[..2]);
         Ok(b)
     }
+
     pub fn uri(&self) -> Result<String> {
         Ok(format!(
             "rtcsleeper://pair/{}",
-            URL_SAFE_NO_PAD.encode(self.bytes()?)
+            URL_SAFE_NO_PAD.encode(self.qr_bytes()?)
         ))
     }
+
     pub fn phrase(&self) -> Result<String> {
         let b = self.bytes()?;
         let words = bip39::Language::English.word_list();
+
         Ok((0..24)
             .map(|i| {
                 let mut n = 0usize;
                 for bit in i * 11..(i + 1) * 11 {
-                    n = (n << 1) | ((b[bit / 8] >> (7 - bit % 8)) & 1) as usize;
+                    n = (n << 1)
+                        | ((b[bit / 8] >> (7 - bit % 8)) & 1) as usize;
                 }
                 words[n]
             })
             .collect::<Vec<_>>()
             .join(" "))
     }
-    pub fn parse(code: &str, allow_demo: bool) -> Result<Self> {
-        let b = if let Some(s) = code.trim().strip_prefix("rtcsleeper://pair/") {
-            URL_SAFE_NO_PAD.decode(s)?
-        } else {
-            let list = bip39::Language::English.word_list();
-            let s = code.to_lowercase();
-            let words = s.split_whitespace().collect::<Vec<_>>();
-            ensure!(words.len() == 24, "Enter all 24 pairing words");
-            let mut b = vec![0u8; 33];
-            for (i, w) in words.iter().enumerate() {
-                let n = list
-                    .binary_search(w)
-                    .map_err(|_| anyhow::anyhow!("Unknown pairing word"))?;
-                for j in 0..11 {
-                    let bit = i * 11 + j;
-                    b[bit / 8] |= (((n >> (10 - j)) & 1) as u8) << (7 - bit % 8);
-                }
-            }
-            b
-        };
-        ensure!(b.len() == 33 && b[0] == 1, "Unsupported pairing code");
+
+    pub fn parse(code: &str, _allow_demo: bool) -> Result<Self> {
+        let encoded = code
+            .trim()
+            .strip_prefix("rtcsleeper://pair/")
+            .context("A QR code is required to enroll; the 24 words do not contain the Tailcat address")?;
+
+        let b = URL_SAFE_NO_PAD.decode(encoded)?;
+        ensure!(b.len() >= 1 + 2 + 2 + 16 + 8 + 2, "Invalid pairing QR code");
+        ensure!(b[0] == 2, "Unsupported pairing code version");
         ensure!(
-            Sha256::digest(&b[..31])[..2] == b[31..],
+            Sha256::digest(&b[..b.len() - 2])[..2] == b[b.len() - 2..],
             "Pairing code checksum failed"
         );
-        let ip = Ipv4Addr::new(b[1], b[2], b[3], b[4]);
-        let port = u16::from_be_bytes([b[5], b[6]]);
+
+        let address_len = u16::from_be_bytes([b[1], b[2]]) as usize;
+        let address_start = 3;
+        let address_end = address_start + address_len;
+        let metadata_end = address_end + 2 + 16 + 8;
+
         ensure!(
-            tail_ip(ip) || (allow_demo && (ip.is_loopback() || ip == Ipv4Addr::new(10, 0, 2, 2))),
-            "Code must point to a private Tailscale device"
+            address_len > 0 && metadata_end + 2 == b.len(),
+            "Invalid pairing QR code layout"
         );
-        let expires = u64::from_be_bytes(b[23..31].try_into()?);
-        ensure!(expires > now(), "Pairing code expired; generate a new one");
+
+        let address = std::str::from_utf8(&b[address_start..address_end])?
+            .to_string();
+
+        // Address syntax validation must be performed by the Tailcat parser
+        // before this ticket is used to establish a client connection.
+        ensure!(!address.trim().is_empty(), "Invalid Tailcat address");
+
+        let port = u16::from_be_bytes([
+            b[address_end],
+            b[address_end + 1],
+        ]);
         ensure!(port > 0, "Invalid port");
+
+        let secret_start = address_end + 2;
+        let secret_end = secret_start + 16;
+        let expires = u64::from_be_bytes(
+            b[secret_end..secret_end + 8].try_into()?
+        );
+
+        ensure!(expires > now(), "Pairing code expired; generate a new one");
+
         Ok(Self {
-            ip,
+            address,
             port,
-            secret: hex::encode(&b[7..23]),
+            secret: hex::encode(&b[secret_start..secret_end]),
             expires,
         })
     }
+
     pub fn qr_png(&self) -> Result<Vec<u8>> {
         let qr = qrcode::QrCode::new(self.uri()?.as_bytes())?;
         let img = qr
             .render::<image::Luma<u8>>()
             .min_dimensions(320, 320)
             .build();
+
         let mut out = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageLuma8(img).write_to(&mut out, image::ImageFormat::Png)?;
+        image::DynamicImage::ImageLuma8(img)
+            .write_to(&mut out, image::ImageFormat::Png)?;
         Ok(out.into_inner())
     }
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Session {
     pub token: String,
     pub device: String,
-    pub ip: Ipv4Addr,
+    pub address: String,
     pub port: u16,
+
+    // Kept out of the JSON protocol. Store::peer_keys persists this binding.
+    #[serde(skip)]
+    pub peer_key: String,
 }
+
 impl Session {
     pub fn request(&self, op: &str, payload: Value) -> Value {
-        json!({"op":op,"payload":payload,"token":self.token,"at":now(),"id":random_hex(16)})
+        json!({
+            "op": op,
+            "payload": payload,
+            "token": self.token,
+            "at": now(),
+            "id": random_hex(16)
+        })
     }
 }
 #[derive(Default, Serialize, Deserialize)]
@@ -162,6 +220,9 @@ pub struct Store {
     pub pairing: Option<PairTicket>,
     #[serde(default)]
     pub blocked: Vec<String>,
+    /// Authenticated Tailcat peer key indexed by session token.
+    #[serde(default)]
+    pub peer_keys: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub remote_disabled: bool,
 }
@@ -188,8 +249,8 @@ pub enum Authorized {
     },
 }
 impl<B: Backend> Server<B> {
-    pub fn handle(&mut self, r: &Value) -> Result<Value> {
-        match self.authorize(r)? {
+    pub fn handle(&mut self, r: &Value, peer_key: Option<&str>) -> Result<Value> {
+        match self.authorize(r, peer_key)? {
             Authorized::Done(v) => Ok(v),
             Authorized::Run {
                 op,
@@ -198,74 +259,117 @@ impl<B: Backend> Server<B> {
             } => self.backend.execute(&op, &payload, &device),
         }
     }
-    pub fn authorize(&mut self, r: &Value) -> Result<Authorized> {
+pub fn authorize(
+    &mut self,
+    r: &Value,
+    peer_key: Option<&str>,
+) -> Result<Authorized> {
         ensure!(
             !self.store.remote_disabled,
             "Remote access is disabled on the laptop"
         );
         let op = r["op"].as_str().context("Missing operation")?;
         if op == "pair" {
+            let peer_key = peer_key
+                .filter(|key| !key.is_empty())
+                .context("Missing authenticated Tailcat peer identity")?;
+
             let supplied = PairTicket::parse(
                 r["code"].as_str().context("Missing pairing code")?,
                 self.allow_demo,
             )?;
+
             let ticket = self
                 .store
                 .pairing
                 .clone()
                 .context("No active pairing code; generate a new one on the laptop")?;
+
             let t = now();
             ensure!(
                 ticket.expires > t
                     && ticket.expires <= t + PAIR_TTL + 60
-                    && supplied.ip == ticket.ip
+                    && supplied.address == ticket.address
                     && supplied.port == ticket.port
                     && supplied.expires == ticket.expires
                     && same(&supplied.secret, &ticket.secret),
                 "Pairing code rejected or expired; generate a new one"
             );
+
             let device = r["device"].as_str().context("Missing device name")?;
             ensure!(
-                !device.is_empty() && device.len() <= 80 && !device.chars().any(char::is_control),
+                !device.is_empty()
+                    && device.len() <= 80
+                    && !device.chars().any(char::is_control),
                 "Invalid device name"
             );
+
             // A phone that pairs again replaces its own earlier unapproved entry.
             // Approved devices are never evicted by a new pairing.
             let waiting = self.store.blocked.clone();
-            self.store
+
+            let replaced = self
+                .store
                 .sessions
-                .retain(|s| !(s.device == device && waiting.contains(&device_id(s))));
+                .iter()
+                .filter(|s| {
+                    s.device == device && waiting.contains(&device_id(s))
+                })
+                .map(|s| s.token.clone())
+                .collect::<Vec<_>>();
+
+            self.store.sessions.retain(|s| {
+                !(s.device == device && waiting.contains(&device_id(s)))
+            });
+
+            for token in replaced {
+                self.store.peer_keys.remove(&token);
+            }
+
             let live = self
                 .store
                 .sessions
                 .iter()
                 .map(device_id)
                 .collect::<HashSet<_>>();
+
             self.store.blocked.retain(|id| live.contains(id));
+
             let pending = self
                 .store
                 .sessions
                 .iter()
                 .filter(|s| self.store.blocked.contains(&device_id(s)))
                 .count();
+
             ensure!(
                 pending < MAX_PENDING,
                 "Too many devices are waiting for approval; remove them on the laptop"
             );
+
             ensure!(
                 self.store.sessions.len() < MAX_DEVICES,
                 "Device limit reached; remove unused devices on the laptop"
             );
+
             let session = Session {
                 token: random_hex(32),
                 device: device.into(),
-                ip: ticket.ip,
+                address: ticket.address,
                 port: ticket.port,
+                peer_key: peer_key.into(),
             };
+
+            self.store
+                .peer_keys
+                .insert(session.token.clone(), peer_key.into());
+
             self.store.blocked.push(device_id(&session));
             self.store.sessions.push(session.clone());
+
             // Single use: the code is burned as soon as it pairs a phone.
             self.store.pairing = None;
+
             return Ok(Authorized::Done(serde_json::to_value(session)?));
         }
         let token = r["token"].as_str().context("Not paired")?;
@@ -280,6 +384,22 @@ impl<B: Backend> Server<B> {
             !self.store.blocked.contains(&device_id(&session)),
             "Waiting for laptop approval, or device access is blocked. Use Settings > Remote Control > Allow selected on the laptop."
         );
+
+        // A tailcat connection must present the key the session was paired with.
+        // The LAN fast path authenticates the same session by its token instead,
+        // so it arrives without a peer key and is not held to this check.
+        if let Some(authenticated_key) = peer_key.filter(|key| !key.is_empty()) {
+            let stored_key = self
+                .store
+                .peer_keys
+                .get(&session.token)
+                .context("Device has no stored Tailcat identity; pair it again")?;
+
+            ensure!(
+                same(stored_key, authenticated_key),
+                "Authenticated Tailcat device does not match this session"
+            );
+        }
         let at = r["at"].as_u64().context("Missing command timestamp")?;
         ensure!(
             now().abs_diff(at) <= 30,
@@ -387,6 +507,8 @@ pub fn exchange<S: Read + Write>(stream: &mut S, r: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_KEY: &str = "test-peer-key";
     struct Fake {
         writes: usize,
     }
@@ -399,7 +521,7 @@ mod tests {
     fn server() -> Server<Fake> {
         Server {
             store: Store {
-                pairing: Some(PairTicket::new("100.80.1.2".parse().unwrap(), PORT)),
+                pairing: Some(PairTicket::new("test-address".into(), PORT)),
                 ..Store::default()
             },
             backend: Fake { writes: 0 },
@@ -409,11 +531,12 @@ mod tests {
     #[test]
     fn qr_and_phrase_same_ticket() {
         let t = server().store.pairing.unwrap();
-        for code in [t.uri().unwrap(), t.phrase().unwrap()] {
-            let p = PairTicket::parse(&code, false).unwrap();
-            assert_eq!(p.secret, t.secret);
-            assert_eq!(p.ip, t.ip);
-        }
+        let p = PairTicket::parse(&t.uri().unwrap(), false).unwrap();
+        assert_eq!(p.secret, t.secret);
+        assert_eq!(p.address, t.address);
+        assert_eq!(p.port, t.port);
+        // The 24 words cannot hold an address, so they never enroll on their own.
+        assert!(PairTicket::parse(&t.phrase().unwrap(), false).is_err());
         assert!(t.qr_png().unwrap().starts_with(b"\x89PNG"));
         let pixels = image::load_from_memory(&t.qr_png().unwrap())
             .unwrap()
@@ -432,39 +555,42 @@ mod tests {
         assert_eq!(PairTicket::parse(&decoded, false).unwrap().secret, t.secret);
     }
     #[test]
-    fn checksum_and_external_ip_rejected() {
+    fn checksum_and_tampered_code_rejected() {
         let mut t = server().store.pairing.unwrap();
-        t.ip = "8.8.8.8".parse().unwrap();
-        assert!(PairTicket::parse(&t.uri().unwrap(), false).is_err());
+        let mut bytes = URL_SAFE_NO_PAD.decode(t.uri().unwrap().trim_start_matches("rtcsleeper://pair/")).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        assert!(PairTicket::parse(&format!("rtcsleeper://pair/{}", URL_SAFE_NO_PAD.encode(&bytes)), false).is_err());
         assert!(PairTicket::parse("hello world", false).is_err());
+        assert!(PairTicket::parse(&t.phrase().unwrap(), false).is_err());
         t.expires = now() - 1;
         assert!(PairTicket::parse(&t.uri().unwrap(), true).is_err());
     }
     #[test]
     fn single_use_pairing_access_control_and_replay() {
         let mut s = server();
-        let code = s.store.pairing.as_ref().unwrap().phrase().unwrap();
+        let code = s.store.pairing.as_ref().unwrap().uri().unwrap();
         let req = json!({"op":"pair","code":code,"device":"Android test"});
-        let session: Session = serde_json::from_value(s.handle(&req).unwrap()).unwrap();
-        assert!(s.handle(&req).is_err(), "code must be single use");
-        assert!(s.handle(&session.request("status", json!({}))).is_err());
+        let session: Session = serde_json::from_value(s.handle(&req, Some(TEST_KEY)).unwrap()).unwrap();
+        assert!(s.handle(&req, Some(TEST_KEY)).is_err(), "code must be single use");
+        assert!(s.handle(&session.request("status", json!({})), Some(TEST_KEY)).is_err());
         s.store.blocked.clear();
         s.store.remote_disabled = true;
-        assert!(s.handle(&session.request("status", json!({}))).is_err());
+        assert!(s.handle(&session.request("status", json!({})), Some(TEST_KEY)).is_err());
         s.store.remote_disabled = false;
         let req = session.request("status", json!({}));
-        assert!(s.handle(&req).is_ok());
-        assert!(s.handle(&req).is_err());
+        assert!(s.handle(&req, Some(TEST_KEY)).is_ok());
+        assert!(s.handle(&req, Some(TEST_KEY)).is_err());
         let mut stale = session.request("pause", json!({}));
         stale["at"] = json!(now() - 60);
-        assert!(s.handle(&stale).is_err());
+        assert!(s.handle(&stale, Some(TEST_KEY)).is_err());
         assert_eq!(s.backend.writes, 1);
         let mut bad = session.request("cancel", json!({}));
         bad["token"] = json!("bad");
-        assert!(s.handle(&bad).is_err());
+        assert!(s.handle(&bad, Some(TEST_KEY)).is_err());
     }
     fn pair_request(s: &Server<Fake>, name: &str) -> Value {
-        let code = s.store.pairing.as_ref().unwrap().phrase().unwrap();
+        let code = s.store.pairing.as_ref().unwrap().uri().unwrap();
         json!({"op":"pair","code":code,"device":name})
     }
     #[test]
@@ -473,10 +599,10 @@ mod tests {
         let mut t = s.store.pairing.clone().unwrap();
         t.expires = now() - 1;
         s.store.pairing = Some(t.clone());
-        assert!(s.handle(&pair_request(&s, "Phone")).is_err());
+        assert!(s.handle(&pair_request(&s, "Phone"), Some(TEST_KEY)).is_err());
         t.expires = u64::MAX; // legacy never-expiring ticket from an old store
         s.store.pairing = Some(t);
-        assert!(s.handle(&pair_request(&s, "Phone")).is_err());
+        assert!(s.handle(&pair_request(&s, "Phone"), Some(TEST_KEY)).is_err());
         assert!(s.store.sessions.is_empty());
     }
     #[test]
@@ -484,35 +610,35 @@ mod tests {
         let mut s = server();
         let mut first = None;
         for i in 0..MAX_PENDING {
-            s.store.pairing = Some(PairTicket::new("100.80.1.2".parse().unwrap(), PORT));
-            let v = s.handle(&pair_request(&s, &format!("Phone {i}"))).unwrap();
+            s.store.pairing = Some(PairTicket::new("test-address".into(), PORT));
+            let v = s.handle(&pair_request(&s, &format!("Phone {i}")), Some(TEST_KEY)).unwrap();
             first.get_or_insert(v);
         }
-        s.store.pairing = Some(PairTicket::new("100.80.1.2".parse().unwrap(), PORT));
-        assert!(s.handle(&pair_request(&s, "One too many")).is_err());
+        s.store.pairing = Some(PairTicket::new("test-address".into(), PORT));
+        assert!(s.handle(&pair_request(&s, "One too many"), Some(TEST_KEY)).is_err());
         // Same name pairing again replaces its own unapproved entry.
-        assert!(s.handle(&pair_request(&s, "Phone 0")).is_ok());
+        assert!(s.handle(&pair_request(&s, "Phone 0"), Some(TEST_KEY)).is_ok());
         assert_eq!(s.store.sessions.len(), MAX_PENDING);
         assert_eq!(s.store.blocked.len(), MAX_PENDING);
     }
     #[test]
     fn approved_device_not_evicted_by_same_name() {
         let mut s = server();
-        let v = s.handle(&pair_request(&s, "Pixel")).unwrap();
+        let v = s.handle(&pair_request(&s, "Pixel"), Some(TEST_KEY)).unwrap();
         let session: Session = serde_json::from_value(v).unwrap();
         s.store.blocked.clear();
-        s.store.pairing = Some(PairTicket::new("100.80.1.2".parse().unwrap(), PORT));
-        s.handle(&pair_request(&s, "Pixel")).unwrap();
+        s.store.pairing = Some(PairTicket::new("test-address".into(), PORT));
+        s.handle(&pair_request(&s, "Pixel"), Some(TEST_KEY)).unwrap();
         assert!(s.store.sessions.iter().any(|x| x.token == session.token));
         assert_eq!(s.store.sessions.len(), 2);
     }
     #[test]
     fn authorize_never_runs_backend() {
         let mut s = server();
-        let v = s.handle(&pair_request(&s, "Pixel")).unwrap();
+        let v = s.handle(&pair_request(&s, "Pixel"), Some(TEST_KEY)).unwrap();
         let session: Session = serde_json::from_value(v).unwrap();
         s.store.blocked.clear();
-        let a = s.authorize(&session.request("status", json!({}))).unwrap();
+        let a = s.authorize(&session.request("status", json!({})), Some(TEST_KEY)).unwrap();
         assert!(matches!(a, Authorized::Run { .. }));
         assert_eq!(s.backend.writes, 0);
     }

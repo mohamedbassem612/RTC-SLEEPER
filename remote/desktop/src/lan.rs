@@ -193,7 +193,7 @@ fn respond(
         },
     )?;
     stream.set_deadline(Instant::now() + Duration::from_secs(12));
-    reply_request(stream, |request| {
+    reply_request(stream, None, |request, _peer_key| {
         ensure!(
             request["op"] != "pair"
                 && request["token"]
@@ -201,7 +201,7 @@ fn respond(
                     .is_some_and(|value| same(value, &token)),
             "LAN connection requires this phone's existing pairing"
         );
-        serve_remote(server, laptop, store_path, request)
+        serve_remote(server, laptop, store_path, request, None)
     });
     Ok(())
 }
@@ -217,8 +217,9 @@ mod tests {
         let session = Session {
             token: random_hex(32),
             device: "Loopback test phone".into(),
-            ip: Ipv4Addr::new(100, 80, 1, 2),
+            address: "test-address".into(),
             port: rtc_remote_core::PORT,
+            peer_key: String::new(),
         };
         let server = Mutex::new(Server {
             store: Store {
@@ -231,8 +232,10 @@ mod tests {
         });
         let laptop = Mutex::new(Laptop {
             mock: true,
+            dry_run: false,
             state: json!({"status": "idle"}),
             commands: vec![],
+            dry_run_sleep: None,
         });
         let call = |request: serde_json::Value| {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
