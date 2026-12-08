@@ -1,7 +1,6 @@
 #include "window.h"
 #include <QApplication>
 #include <QDateTime>
-#include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
@@ -26,7 +25,6 @@
 #include <QScreen>
 #include <QTimer>
 #include <QToolButton>
-#include <QUrl>
 #include <QVBoxLayout>
 #include <QVariantAnimation>
 
@@ -959,16 +957,14 @@ void Window::remoteDialog() {
     auto update = [&] {
         try {
             auto s = request("status");
-            bool ready = s["BackendState"] == "Running";
+            bool ready = !s["demo"].toBool() && !s["address"].toString().isEmpty();
             status->setText(
-                ready ? text("Private network connected. A pairing code lasts 15 minutes and pairs one phone. "
+                ready ? text("Secure link ready. A pairing code lasts 15 minutes and pairs one phone. "
                              "Compare the device ID with the one shown on the phone before choosing Allow.",
-                             "الشبكة الخاصة متصلة. كود الاقتران صالح 15 دقيقة ويقترن به هاتف واحد. "
+                             "الرابط الآمن جاهز. كود الاقتران صالح 15 دقيقة ويقترن به هاتف واحد. "
                              "قارن رقم الجهاز بالظاهر على الهاتف قبل الضغط على السماح.")
-                      : text("Not signed in to Tailscale. Open Settings > Private network to sign in "
-                             "with the same account used in the Android app.",
-                             "غير مسجّل الدخول في Tailscale. افتح الإعدادات > الشبكة الخاصة وسجّل بنفس "
-                             "الحساب المستخدم في تطبيق أندرويد."));
+                      : text("This service runs in mock mode, so it has no link address and cannot pair a phone.",
+                             "هذه الخدمة تعمل في وضع المحاكاة، فلا يوجد عنوان رابط ولا يمكن اقتران هاتف."));
             generate->setEnabled(ready);
             regenerate->setEnabled(ready);
             auto access = request("devices");
@@ -1103,89 +1099,24 @@ void Window::settingsDialog() {
     lang->setCurrentIndex(arabic_ ? 1 : 0);
     l->addWidget(lang);
 #ifndef Q_OS_WIN
-    l->addWidget(label(text("Private network (Tailscale)", "الشبكة الخاصة (Tailscale)"), "heading"));
-    auto *netStatus = label("", "muted");
-    netStatus->setWordWrap(true);
-    l->addWidget(netStatus);
-    auto *account = button(text("Sign in", "تسجيل الدخول"));
-    l->addWidget(account);
-    QString loginUrl, openedUrl;
-    bool signedIn = false, netBusy = false, openWhenReady = false;
-    // quiet=true: background refresh that never disables the dialog (no flicker).
-    auto refreshNetwork = [&](bool quiet) {
-        if (netBusy)
-            return;
-        netBusy = true;
-        try {
-            auto st = remoteRequest(quiet ? nullptr : &d, "status");
-            loginUrl = st["AuthURL"].toString();
-            auto backend = st["BackendState"].toString();
-            signedIn = backend == "Running";
-            // The sign-in link can arrive a moment after the request: open it once it does.
-            if (openWhenReady && loginUrl.startsWith("https://login.tailscale.com/") &&
-                loginUrl != openedUrl) {
-                openedUrl = loginUrl;
-                openWhenReady = false;
-                QDesktopServices::openUrl(QUrl(loginUrl));
-            }
-            QString who;
-            auto self = st["Self"].toObject();
-            auto user = st["User"].toObject()[QString::number(self["UserID"].toInteger())].toObject();
-            if (!user["LoginName"].toString().isEmpty())
-                who = user["LoginName"].toString();
-            if (signedIn)
-                netStatus->setText(who.isEmpty() ? text("Signed in.", "مسجّل الدخول.")
-                                                 : text("Signed in as ", "مسجّل الدخول باسم ") + who);
-            else if (backend == "NeedsLogin" && loginUrl.isEmpty())
-                netStatus->setText(text("Not signed in.", "غير مسجّل الدخول."));
-            else if (!loginUrl.isEmpty())
-                netStatus->setText(text("Waiting for you to finish signing in in the browser.",
-                                        "بانتظار إتمام تسجيل الدخول في المتصفح."));
-            else
-                netStatus->setText(text("Private network: ", "الشبكة الخاصة: ") + backend);
-            account->setText(signedIn ? text("Sign out", "تسجيل الخروج") : text("Sign in", "تسجيل الدخول"));
-            account->setEnabled(true);
-        } catch (const std::exception &e) {
-            netStatus->setText(e.what());
-            account->setEnabled(false);
-        }
-        netBusy = false;
-    };
-    connect(account, &QPushButton::clicked, &d, [&] {
-        if (netBusy)
-            return;
-        try {
-            if (signedIn) {
-                if (QMessageBox::question(
-                        &d, text("Sign out?", "تسجيل الخروج؟"),
-                        text("This laptop will leave your Tailscale network and every paired phone will be "
-                             "cleared. You can sign in with a different account afterwards.",
-                             "سيخرج هذا الكمبيوتر من شبكة Tailscale وسيتم مسح كل الهواتف المقترنة. "
-                             "يمكنك تسجيل الدخول بحساب مختلف بعد ذلك.")) != QMessageBox::Yes)
-                    return;
-                netBusy = true;
-                remoteRequest(&d, "logout");
-                netBusy = false;
-                netStatus->setText(text("Signed out. Press Sign in to use another account.",
-                                        "تم تسجيل الخروج. اضغط تسجيل الدخول لاستخدام حساب آخر."));
-                refreshNetwork(false);
-                return;
-            }
-            netBusy = true;
-            remoteRequest(&d, "login");
-            netBusy = false;
-            openWhenReady = true;
-            refreshNetwork(false);
-        } catch (const std::exception &e) {
-            netBusy = false;
-            netStatus->setText(e.what());
-        }
-    });
-    QTimer netTimer;
-    netTimer.setInterval(3000);
-    connect(&netTimer, &QTimer::timeout, &d, [&] { refreshNetwork(true); });
-    refreshNetwork(false);
-    netTimer.start();
+    l->addWidget(label(text("Secure link", "الرابط الآمن"), "heading"));
+    auto *linkStatus = label("", "muted");
+    linkStatus->setWordWrap(true);
+    l->addWidget(linkStatus);
+    try {
+        auto st = remoteRequest(&d, "status");
+        auto address = st["address"].toString();
+        if (st["demo"].toBool() || address.isEmpty())
+            linkStatus->setText(text("This service runs in mock mode, so this laptop has no link address.",
+                                     "هذه الخدمة تعمل في وضع المحاكاة، فلا يوجد عنوان رابط لهذا الكمبيوتر."));
+        else
+            linkStatus->setText(text("This laptop: ", "هذا الكمبيوتر: ") + address.left(8) +
+                                text(". No account needed. Phones pair with the QR code from "
+                                     "Remote Control · Android below.",
+                                     ". بدون حساب. الهاتف يقترن بكود QR من زر التحكم عن بعد · أندرويد بالأسفل."));
+    } catch (const std::exception &e) {
+        linkStatus->setText(e.what());
+    }
 #endif
     auto *logs = button(text("Activity Logs", "سجل النشاط"));
     l->addWidget(logs);
