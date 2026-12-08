@@ -1,5 +1,10 @@
 use rtc_remote_core::{device_id, Session};
 
+/// The laptop's Tailcat address is secret, so screens show a short device id instead.
+pub(crate) fn laptop_label(session: &Session) -> String {
+    format!("Laptop · {}", &device_id(session)[..8])
+}
+
 pub(crate) fn same_laptop(a: &Session, b: &Session) -> bool {
     a.address == b.address && a.port == b.port
 }

@@ -484,7 +484,7 @@ impl Mobile {
                         self.screen,
                         Screen::Home | Screen::Schedule | Screen::History
                     ) {
-                        ui.small(format!("Laptop · {}:{}", session.ip, session.port));
+                        ui.small(laptop_label(session));
                     }
                 }
             });
@@ -566,7 +566,7 @@ impl Mobile {
                     .id_salt((
                         self.screen as usize,
                         section,
-                        self.session.as_ref().map(|s| (s.ip, s.port)),
+                        self.session.as_ref().map(|s| (s.address.clone(), s.port)),
                     ))
                     .show(&mut content, |ui| {
                         ui.set_max_width(ui.available_width().min(560.));
@@ -707,7 +707,7 @@ impl Mobile {
             });
             card(ui, |ui| {
                 for (n, t) in [
-                    ("1", "Sign in to Tailscale"),
+                    ("1", "Open RTC Sleeper on your laptop"),
                     ("2", "Scan the QR code from your laptop"),
                     ("3", "Approve the connection on your laptop"),
                 ] {
@@ -718,23 +718,7 @@ impl Mobile {
                 }
             });
         }
-        let phase = network_phase(self.network["BackendState"].as_str().unwrap_or("Starting"));
-        if phase != NetworkPhase::Running {
-            if button(
-                ui,
-                if self.node.is_none() {
-                    "Connect Private Network"
-                } else {
-                    "Sign in to Tailscale"
-                },
-                false,
-            ) {
-                self.screen = Screen::Settings;
-                self.settings_section = 1;
-            }
-        } else {
-            ui.colored_label(GREEN, "Tailscale connected");
-        }
+        ui.colored_label(GREEN, "Secure link ready");
         if button(ui, "Scan QR Code", true) {
             self.adapter("scanQr");
         }
@@ -743,13 +727,13 @@ impl Mobile {
         }
         if self.alternative_pairing {
             card(ui, |ui| {
-                ui.label("On your laptop: Settings > Remote Control > Show QR / pairing phrase.");
-                if button(ui, "Enter Pairing Phrase", false) {
+                ui.label("On your laptop: Settings > Remote Control > Show QR. The 24-word phrase no longer works; paste the QR link instead.");
+                if button(ui, "Enter QR Link", false) {
                     self.adapter("enterPhrase");
                 }
                 ui.add(
                     egui::TextEdit::multiline(&mut self.phrase)
-                        .hint_text("Paste pairing phrase or QR link")
+                        .hint_text("Paste the QR link (rtcsleeper://pair/...)")
                         .desired_width(f32::INFINITY)
                         .desired_rows(4),
                 );
@@ -813,7 +797,7 @@ impl Mobile {
                 if online {
                     match self.last_route {
                         Some(Route::Lan) => "Online · Local Wi-Fi",
-                        Some(Route::Tailscale) => "Online · Tailscale",
+                        Some(Route::Tailcat) => "Online · Secure link",
                         _ => "Online · Connected",
                     }
                 } else if !self.probed && self.background.running() {
@@ -1144,7 +1128,7 @@ impl Mobile {
             for (heading, items) in [
                 (
                     "Account",
-                    vec![(1, "Tailscale", "Private network & sign-in")],
+                    vec![(1, "Secure link", "Tailcat connection")],
                 ),
                 (
                     "Devices",
@@ -1183,41 +1167,9 @@ impl Mobile {
             }
             1 => {
                 card(ui, |ui| {
-                    ui.heading("Tailscale");
-                    let state = self.network["BackendState"]
-                        .as_str()
-                        .unwrap_or("Starting")
-                        .to_owned();
-                    ui.label(format!("Network: {state}"));
-                    let uid = self.network["Self"]["UserID"]
-                        .as_i64()
-                        .unwrap_or(0)
-                        .to_string();
-                    if let Some(w) = self.network["User"][uid.as_str()]["LoginName"].as_str() {
-                        ui.label(w);
-                    }
-                    if let Some(url) = self.network["AuthURL"]
-                        .as_str()
-                        .filter(|s| s.starts_with("https://login.tailscale.com/"))
-                        .map(str::to_owned)
-                    {
-                        if button(ui, "Finish Sign-in in Browser", true) {
-                            let _ = java_string("openBrowser", Some(&url));
-                        }
-                    }
-                    ui.add_enabled_ui(!self.busy && !self.background.running(), |ui| {
-                        if self.node.is_none() {
-                            if button(ui, "Reconnect", true) {
-                                self.start_network();
-                            }
-                        } else if state == "Running" {
-                            if button(ui, "Sign Out", false) {
-                                self.confirm = Some(("signout".into(), json!({})));
-                            }
-                        } else if button(ui, "Sign In", true) {
-                            self.network_account(false);
-                        }
-                    });
+                    ui.heading("Secure link");
+                    ui.label("Tailcat: encrypted, no account or sign-in.");
+                    ui.small("Pair each laptop with its QR code. Phones paired with the Tailscale version must pair again.");
                 });
             }
             MY_DEVICES => {
@@ -1236,7 +1188,7 @@ impl Mobile {
                         .as_ref()
                         .is_some_and(|current| same_laptop(current, laptop));
                     card(ui, |ui| {
-                        ui.label(RichText::new(format!("{}:{}", laptop.ip, laptop.port)).strong());
+                        ui.label(RichText::new(laptop_label(laptop)).strong());
                         if selected {
                             ui.label("Selected laptop");
                             if button(ui, "Connection Details", false) {
@@ -1289,7 +1241,7 @@ impl Mobile {
                     if button(ui, "Updates", false) {
                         self.settings_section = UPDATES;
                     }
-                    ui.small("Encrypted private networking with Tailscale. Hardware wake depends on the laptop's firmware.");
+                    ui.small("Encrypted private networking with Tailcat. Hardware wake depends on the laptop's firmware.");
                 });
                 card(ui, |ui| {
                     ui.heading("Developer");
@@ -1369,7 +1321,7 @@ impl Mobile {
             && network == NetworkPhase::SignedOut
         {
             Some((
-                "Tailscale Disconnected",
+                "Secure Link Unavailable",
                 "Private network unavailable. Reconnect to control your laptop.",
                 "Reconnect",
                 false,
@@ -1378,6 +1330,7 @@ impl Mobile {
         } else if e.contains("pairing code")
             || e.contains("pairing word")
             || e.contains("24 pairing words")
+            || e.contains("QR code is required")
             || e.contains("checksum")
         {
             Some((
@@ -1504,7 +1457,6 @@ impl Mobile {
             "cancel"=>("Remove Schedule?","Remove the current schedule and its associated wake alarm?","Remove"),
             "forget"=>("Forget Laptop?","Remove this laptop from your phone? Access on the laptop must be revoked separately.","Forget"),
             "clear"=>("Clear Saved Data?","Delete the selected laptop’s saved form, cached status, history and logs?","Clear Data"),
-            "signout"=>("Sign Out?","Sign in again to control your laptop over Tailscale.","Sign Out"),
             _=>("Resume Schedule?","Recalculate the next future sleep cycle and arm its RTC wake alarm?","Resume"),
         };
         let modal = modal("confirm_action").show(ctx, |ui| {
@@ -1513,7 +1465,7 @@ impl Mobile {
             ui.label(message);
             if op != "signout" {
                 if let Some(session) = &self.session {
-                    ui.small(format!("Laptop · {}:{}", session.ip, session.port));
+                    ui.small(laptop_label(session));
                 }
             }
             if op == "schedule" {
@@ -1547,7 +1499,6 @@ impl Mobile {
                             self.now = false;
                             self.last_ok = None;
                         }
-                        "signout" => self.network_account(true),
                         _ => {
                             if op == "schedule"
                                 && payload["now"] != true

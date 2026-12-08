@@ -1,16 +1,15 @@
 use super::{activity, java_string, Message, CONNECTION_CHANGES};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use rtc_remote_core::{
     exchange,
     lan::{is_local_address, LanKey, SecureStream, DISCOVERY_WINDOW, PORT},
-    presence::{network_phase, NetworkPhase, NETWORK_STARTING},
-    tailnet::TailNode,
+    tailcat::TailNode,
     Session,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream},
     os::fd::AsRawFd,
@@ -27,7 +26,7 @@ pub(super) const RPC_TIMEOUT: Duration = Duration::from_secs(12);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Route {
     Lan,
-    Tailscale,
+    Tailcat,
     Demo,
 }
 
@@ -39,14 +38,16 @@ struct LocalEndpoints {
 
 #[derive(Default)]
 pub(super) struct Connector {
-    node: Arc<Mutex<Option<Arc<TailNode>>>>,
+    // A Tailcat client is bound to one laptop address, so there is one per laptop.
+    // All of them share the phone's single persisted node identity.
+    nodes: Arc<Mutex<HashMap<String, Arc<TailNode>>>>,
     local: Mutex<LocalEndpoints>,
 }
 
 impl Connector {
     pub(super) fn for_another_laptop(&self) -> Self {
         Self {
-            node: self.node.clone(),
+            nodes: self.nodes.clone(),
             local: Mutex::default(),
         }
     }
@@ -58,35 +59,29 @@ impl Connector {
             .unavailable = None;
     }
 
-    pub(super) fn start_node(&self, tx: &Sender<Message>) -> Result<Arc<TailNode>> {
-        let mut node = self
-            .node
+    fn node_for(&self, address: &str) -> Result<Arc<TailNode>> {
+        let mut nodes = self
+            .nodes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(node) = node.as_ref() {
+        if let Some(node) = nodes.get(address) {
             return Ok(node.clone());
         }
         let app = activity()?;
         let private_dir = app
             .internal_data_path()
             .context("Private app storage unavailable")?;
-        let library = PathBuf::from(java_string("libraryDirectory", None)?).join("libtailscale.so");
-        let snapshot = java_string("networkSnapshot", None)?;
-        let started = TailNode::new_android(
-            &library,
-            &private_dir.join("tailnet"),
-            "rtc-sleeper-android",
-            &snapshot,
-        )?;
-        *node = Some(started.clone());
-        let _ = tx.send(Message::Node(started.clone()));
-        Ok(started)
+        let library = PathBuf::from(java_string("libraryDirectory", None)?).join("libtailcat.so");
+        // TailNode keeps its identity in a "tailcat" folder under the directory it is given.
+        let node = TailNode::client(&library, &private_dir, address)?;
+        nodes.insert(address.to_owned(), node.clone());
+        Ok(node)
     }
 
-    pub(super) fn network_status(&self, tx: &Sender<Message>) -> Result<Value> {
-        let node = self.start_node(tx)?;
-        node.update_android_network(&java_string("networkSnapshot", None)?)?;
-        node.status()
+    /// There is no account to sign in to any more: the laptop's secret address is the
+    /// only network state. The UI still reads this shape, so report a running network.
+    pub(super) fn network_status(&self, _tx: &Sender<Message>) -> Result<Value> {
+        Ok(json!({"BackendState": "Running"}))
     }
 
     /// Safe to call for a mutation. Only failures before sending the request choose another path.
@@ -96,10 +91,11 @@ impl Connector {
         request: &Value,
         demo: bool,
         timeout: Duration,
-        tx: &Sender<Message>,
+        _tx: &Sender<Message>,
     ) -> Result<(Value, Route)> {
-        if demo && cfg!(debug_assertions) && is_demo_address(session.ip) {
-            let address = SocketAddr::V4(SocketAddrV4::new(session.ip, session.port));
+        if demo && cfg!(debug_assertions) && is_demo_address(&session.address) {
+            let ip: Ipv4Addr = session.address.parse()?;
+            let address = SocketAddr::V4(SocketAddrV4::new(ip, session.port));
             let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(5))?;
             socket.set_read_timeout(Some(Duration::from_secs(3)))?;
             socket.set_write_timeout(Some(Duration::from_secs(3)))?;
@@ -111,33 +107,9 @@ impl Connector {
                 return Ok((exchange(&mut stream, request)?, Route::Lan));
             }
         }
-        let node = self.ready_node(tx)?;
-        let endpoint = format!("{}:{}", session.ip, session.port);
-        let mut stream = node.dial_timeout(&endpoint, timeout)?;
-        Ok((exchange(&mut stream, request)?, Route::Tailscale))
-    }
-
-    fn ready_node(&self, tx: &Sender<Message>) -> Result<Arc<TailNode>> {
-        let node = self.start_node(tx)?;
-        node.update_android_network(&java_string("networkSnapshot", None)?)?;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut reported = None;
-        loop {
-            let status = node.status()?;
-            let phase = network_phase(status["BackendState"].as_str().unwrap_or("Starting"));
-            if reported != Some(phase) {
-                let _ = tx.send(Message::NetworkInfo(status));
-                reported = Some(phase);
-            }
-            match phase {
-                NetworkPhase::Running => return Ok(node),
-                NetworkPhase::SignedOut => {
-                    bail!("Private network is signed out. Open Settings to sign in.")
-                }
-                NetworkPhase::Connecting if Instant::now() >= deadline => bail!(NETWORK_STARTING),
-                NetworkPhase::Connecting => std::thread::sleep(Duration::from_millis(150)),
-            }
-        }
+        let node = self.node_for(&session.address)?;
+        let mut stream = node.dial(session.port, timeout)?;
+        Ok((exchange(&mut stream, request)?, Route::Tailcat))
     }
 
     fn connect_lan(&self, session: &Session) -> Option<SecureStream> {
@@ -209,8 +181,10 @@ impl Connector {
     }
 }
 
-pub(super) fn is_demo_address(ip: Ipv4Addr) -> bool {
-    ip.is_loopback() || ip == Ipv4Addr::new(10, 0, 2, 2)
+pub(super) fn is_demo_address(address: &str) -> bool {
+    address
+        .parse::<Ipv4Addr>()
+        .is_ok_and(|ip| ip.is_loopback() || ip == Ipv4Addr::new(10, 0, 2, 2))
 }
 
 fn parse_local_endpoint(value: &str) -> Option<SocketAddrV4> {
@@ -231,7 +205,7 @@ fn connect(
 
     let deadline = deadline.min(Instant::now() + LAN_CONNECT_BUDGET);
     let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
-    // Bind just this socket so the default route remains available to Tailscale.
+    // Bind just this socket so the default route remains available to Tailcat.
     if unsafe { android_setsocknetwork(wifi, socket.as_raw_fd()) } != 0 {
         return Err(io::Error::last_os_error().into());
     }
@@ -252,8 +226,9 @@ pub(super) fn test_local_wifi(address: &str) -> Result<Value> {
     let session = Session {
         token: "a1".repeat(32),
         device: "LAN instrumentation fixture".into(),
-        ip: Ipv4Addr::new(100, 80, 1, 2),
+        address: "100.80.1.2".into(),
         port: rtc_remote_core::PORT,
+        peer_key: String::new(),
     };
     let connector = Connector::default();
     if address.is_empty() {

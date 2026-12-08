@@ -1,4 +1,4 @@
-use crate::laptops::{cache_filename, decode, same_laptop};
+use crate::laptops::{cache_filename, decode, laptop_label, same_laptop};
 use android_activity::AndroidApp;
 use anyhow::{Context, Result};
 use eframe::egui::{self, Color32, RichText, Vec2};
@@ -11,7 +11,7 @@ use rtc_remote_core::presence::{
     dur, network_phase, presence, schedule_label, sleep_entry, sleeping_until, NetworkPhase,
     NETWORK_STARTING,
 };
-use rtc_remote_core::{tailnet::TailNode, *};
+use rtc_remote_core::*;
 use serde_json::{json, Value};
 use std::{
     path::PathBuf,
@@ -39,8 +39,6 @@ const REFERENCE_DP: f32 = 390.;
 static NETWORK_TEST_STATE: OnceLock<Mutex<String>> = OnceLock::new();
 #[cfg(debug_assertions)]
 static CONNECTION_TEST_STATE: OnceLock<Mutex<String>> = OnceLock::new();
-#[cfg(debug_assertions)]
-static TEST_NODE: OnceLock<Mutex<Option<Arc<TailNode>>>> = OnceLock::new();
 
 #[cfg(debug_assertions)]
 #[no_mangle]
@@ -61,21 +59,13 @@ pub extern "system" fn Java_com_mohamedbassem_rtcsleeper_MainActivity_nativeDial
     env: JNIEnv,
     _: JObject,
 ) -> jni::sys::jstring {
-    let node = TEST_NODE
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let started = Instant::now();
-    let error = node
-        .context("No test node")
-        .and_then(|n| n.dial_timeout("100.127.255.254:48187", Duration::from_millis(200)))
-        .err()
-        .map(|e| e.to_string())
-        .unwrap_or_default();
-    env.new_string(json!({"elapsed_ms":started.elapsed().as_millis(),"error":error}).to_string())
-        .unwrap()
-        .into_raw()
+    // The Tailscale dial probe has no Tailcat equivalent: a Tailcat client is bound to
+    // one laptop address and takes its deadline from the call token.
+    env.new_string(
+        json!({"elapsed_ms":0,"error":"Not applicable to Tailcat"}).to_string(),
+    )
+    .unwrap()
+    .into_raw()
 }
 
 #[cfg(debug_assertions)]
@@ -197,11 +187,9 @@ fn java_string(method: &str, arg: Option<&str>) -> Result<String> {
     Ok(result)
 }
 enum Message {
-    Node(Arc<TailNode>),
     Network(Value),
     /// Result of a user-started sign in / sign out.
     NetworkOp(Value),
-    NetworkInfo(Value),
     Paired(Session),
     /// Result, request sequence number, background poll, logs operation.
     Reply(Result<(Value, Route)>, u64, bool, bool),
@@ -272,7 +260,6 @@ impl BackgroundReads {
 }
 
 struct Mobile {
-    node: Option<Arc<TailNode>>,
     connector: Arc<Connector>,
     session: Option<Session>,
     laptops: Vec<Session>,
@@ -305,7 +292,6 @@ struct Mobile {
     repeat_enabled: bool,
     schedule_enabled: bool,
     draft_backup: Option<Value>,
-    open_when_ready: bool,
     /// Unix time of the newest laptop data held here (live or restored from the saved copy).
     data_epoch: Option<u64>,
     /// True while the numbers on screen came only from the saved copy.
@@ -359,12 +345,12 @@ impl Mobile {
         ctx.set_style(style);
         let (tx, rx) = mpsc::channel();
         let (mut laptops, legacy) = decode(&java_string("loadSession", None).unwrap_or_default());
-        laptops.retain(|s| tail_ip(s.ip) || cfg!(debug_assertions) && is_demo_address(s.ip));
+        // Sessions saved by the Tailscale version carry no Tailcat address: pair again.
+        laptops.retain(|s| !s.address.trim().is_empty());
         let session = laptops.first().cloned();
         let demo =
-            cfg!(debug_assertions) && session.as_ref().is_some_and(|s| is_demo_address(s.ip));
+            cfg!(debug_assertions) && session.as_ref().is_some_and(|s| is_demo_address(&s.address));
         let mut app = Self {
-            node: None,
             connector: Arc::new(Connector::default()),
             session,
             laptops,
@@ -393,7 +379,6 @@ impl Mobile {
             repeat_enabled: false,
             schedule_enabled: true,
             draft_backup: None,
-            open_when_ready: false,
             data_epoch: None,
             from_saved: false,
             cache_dirty: false,
@@ -546,7 +531,7 @@ impl Mobile {
         }
         self.connector = Arc::new(self.connector.for_another_laptop());
         self.demo =
-            cfg!(debug_assertions) && session.as_ref().is_some_and(|s| is_demo_address(s.ip));
+            cfg!(debug_assertions) && session.as_ref().is_some_and(|s| is_demo_address(&s.address));
         self.session = session;
         self.state = json!({});
         self.logs.clear();
@@ -568,7 +553,6 @@ impl Mobile {
         self.history_filter = 0;
         self.schedule_enabled = true;
         self.draft_backup = None;
-        self.open_when_ready = false;
         self.confirm = None;
         self.phrase.clear();
         self.alternative_pairing = false;
@@ -586,15 +570,6 @@ impl Mobile {
         self.settings_section = 0;
     }
     fn apply_network(&mut self, v: Value) {
-        if self.open_when_ready {
-            if let Some(url) = v["AuthURL"]
-                .as_str()
-                .filter(|u| u.starts_with("https://login.tailscale.com/"))
-            {
-                self.open_when_ready = false;
-                let _ = java_string("openBrowser", Some(url));
-            }
-        }
         #[cfg(debug_assertions)]
         {
             *NETWORK_TEST_STATE
@@ -604,37 +579,6 @@ impl Mobile {
                 v["BackendState"].as_str().unwrap_or("").into();
         }
         self.network = v;
-    }
-    /// Sign in or out of Tailscale on this phone (runs off the UI thread).
-    fn network_account(&mut self, sign_out: bool) {
-        let Some(node) = self.node.clone() else {
-            return;
-        };
-        if self.busy {
-            return;
-        }
-        self.busy = true;
-        self.error.clear();
-        self.open_when_ready = !sign_out;
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let result = (|| -> Result<Value> {
-                if sign_out {
-                    node.logout()?;
-                } else {
-                    node.login()?;
-                }
-                std::thread::sleep(Duration::from_millis(600));
-                node.status()
-            })();
-            let _ = tx.send(match result {
-                Ok(v) => Message::NetworkOp(v),
-                Err(e) => Message::Error(e.to_string(), transient(&e), false),
-            });
-        });
-    }
-    fn start_network(&mut self) {
-        self.read_network(false);
     }
     fn read_network(&mut self, background: bool) {
         if self.busy || self.background.running() {
@@ -666,12 +610,13 @@ impl Mobile {
                 return;
             }
         };
-        let demo = cfg!(debug_assertions) && is_demo_address(ticket.ip);
+        let demo = cfg!(debug_assertions) && is_demo_address(&ticket.address);
         let temp = Session {
             token: String::new(),
             device: "Android".into(),
-            ip: ticket.ip,
+            address: ticket.address,
             port: ticket.port,
+            peer_key: String::new(),
         };
         if self.laptops.iter().any(|laptop| same_laptop(laptop, &temp)) {
             self.error = "This laptop is already in My Devices".into();
@@ -748,22 +693,7 @@ impl Mobile {
     }
     fn messages(&mut self) {
         while let Ok(message) = self.rx.try_recv() {
-            if let Message::NetworkInfo(v) = message {
-                self.apply_network(v);
-                continue;
-            }
             match message {
-                Message::Node(node) => {
-                    #[cfg(debug_assertions)]
-                    {
-                        *TEST_NODE
-                            .get_or_init(Default::default)
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            Some(node.clone());
-                    }
-                    self.node = Some(node);
-                }
                 Message::Network(v) => {
                     self.last_poll = Instant::now();
                     self.background.network = false;
@@ -837,7 +767,6 @@ impl Mobile {
                     }
                     self.connection_error(e, is_transient, background);
                 }
-                Message::NetworkInfo(_) => unreachable!(),
             }
         }
     }
@@ -1027,7 +956,7 @@ impl eframe::App for Mobile {
             if let Some(saved) = code.strip_prefix("session:") {
                 if cfg!(debug_assertions) {
                     if let Ok(session) = serde_json::from_str::<Session>(saved) {
-                        if !self.busy && is_demo_address(session.ip) {
+                        if !self.busy && is_demo_address(&session.address) {
                             self.activate_laptop(Some(session));
                         }
                     }

@@ -113,12 +113,12 @@ public final class MainActivity extends NativeActivity {
     public String enterPhrase() {
         runOnUiThread(() -> {
             android.widget.EditText entry = new android.widget.EditText(this);
-            entry.setHint("24-word pairing phrase");
+            entry.setHint("rtcsleeper://pair/...");
             entry.setMinLines(4);
             entry.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE | android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
             entry.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
-            new android.app.AlertDialog.Builder(this).setTitle("Pairing Phrase").setView(entry)
-                .setPositiveButton("Use phrase", (dialog, which) -> nativeScan(entry.getText().toString().trim()))
+            new android.app.AlertDialog.Builder(this).setTitle("Pairing QR Link").setView(entry)
+                .setPositiveButton("Use QR link", (dialog, which) -> nativeScan(entry.getText().toString().trim()))
                 .setNegativeButton("Cancel", null).show();
         });
         return "";
@@ -169,8 +169,7 @@ public final class MainActivity extends NativeActivity {
     }
     public String deviceName() { return (android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL).substring(0, Math.min(70, (android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL).length())); }
     public String openBrowser(String url) {
-        if (!url.startsWith("https://login.tailscale.com/")
-            && !url.equals("https://github.com/mohamedbassem612")
+        if (!url.equals("https://github.com/mohamedbassem612")
             && !url.equals("https://github.com/mohamedbassem612/RTC-SLEEPER")) {
             throw new IllegalArgumentException("Invalid browser URL");
         }

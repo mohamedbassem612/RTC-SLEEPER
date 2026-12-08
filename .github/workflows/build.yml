@@ -37,13 +37,13 @@ jobs:
           systemd-analyze verify packaging/sleep-scheduler.service 2>verify.log || { cat verify.log; exit 1; }
       - name: Build Linux mobile control
         run: |
-          bash scripts/build-tailnet.sh linux dist/remote
+          bash scripts/build-tailcat.sh linux dist/remote
           cargo build --locked --manifest-path remote/Cargo.toml --release -p rtc-sleeper-remote
       - name: Build binary and source archives
         run: |
           mkdir -p dist/rtc-sleeper/build
           mkdir -p dist/rtc-sleeper/dist/remote
-          cp dist/remote/libtailscale.so dist/remote/TAILSCALE-LICENSE remote/target/release/rtc-sleeper-remote dist/rtc-sleeper/dist/remote/
+          cp dist/remote/libtailcat.so dist/remote/TAILCAT-LICENSE remote/target/release/rtc-sleeper-remote dist/rtc-sleeper/dist/remote/
           cp build/sleep-scheduler build/sleep-scheduler-engine dist/rtc-sleeper/build/
           cp -a scripts packaging README.md AGENTS.md LICENSE icon.svg dist/rtc-sleeper/
           strip dist/rtc-sleeper/build/sleep-scheduler dist/rtc-sleeper/build/sleep-scheduler-engine
@@ -52,7 +52,7 @@ jobs:
           chmod +x dist/rtc-sleeper-linux-x86_64.run
           payload_line="$(awk '/^__RTC_SLEEPER_PAYLOAD__$/ {print NR+1; exit}' dist/rtc-sleeper-linux-x86_64.run)"
           tail -n "+$payload_line" dist/rtc-sleeper-linux-x86_64.run | tar -tz > dist/installer-files.txt
-          for entry in build/sleep-scheduler build/sleep-scheduler-engine dist/remote/rtc-sleeper-remote dist/remote/libtailscale.so packaging/rtc-sleeper-remote.service; do
+          for entry in build/sleep-scheduler build/sleep-scheduler-engine dist/remote/rtc-sleeper-remote dist/remote/libtailcat.so packaging/rtc-sleeper-remote.service; do
             awk -v entry="rtc-sleeper/$entry" '$0 == entry {found=1} END {exit !found}' dist/installer-files.txt
           done
           git archive --format=tar.gz --prefix=rtc-sleeper-source/ -o dist/rtc-sleeper-source.tar.gz HEAD

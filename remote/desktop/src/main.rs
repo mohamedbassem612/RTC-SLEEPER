@@ -802,8 +802,11 @@ fn main() -> Result<()> {
                     );
                 }
                 Err(e) => {
-                    eprintln!("{e}");
-                    std::thread::sleep(Duration::from_secs(1));
+                    // The 5 s accept timeout is the normal idle case (Tailcat status 3).
+                    if !e.to_string().contains("status 3") {
+                        eprintln!("{e}");
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
                 }
             }
         }
